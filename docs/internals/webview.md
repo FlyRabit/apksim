@@ -186,6 +186,29 @@ open width (HorizontalScrollView) is laid out for the display's width.
 A picture has at most 16384 pixels a side and 16 million in all (HWUI throws for a bitmap over 100 MB): a longer page has
 its full height in the layout and is drawn from the top as far as that, which stderr says once.
 
+On Linux a page longer than its `wrap_content` view (there is no more room), or than 16000 pixels, is laid out for the view's
+height, 4096 pixels at most, and scrolls in it (`view_is_giant`). A picture is of the part it has scrolled to; one of the
+whole document only ever showed its top (`aViewWithThePagesSizeShowsWhereItIs`). So `100vh` is the view's height in such a
+page, not next to nothing. The next page that is committed, and a view that becomes `wrap_content` with its page there
+(`aViewThatTakesThePagesHeightLater`), are measured at 1 CSS pixel again (`remeasure`), or a `100vh` part and a footer would
+stay longer than the view for good (`aPageAfterALongOneIsAsHighAsAFirstOne`). A page that is longer than the view in the one
+layout and fits in the other (`@media (min-height)`) keeps the view's height, or it would switch with every picture
+(`stays_giant`, `aPageThatFitsAtOneHeightOnlyKeepsItsLayout`), until the next page or another size of the view; in a
+HorizontalScrollView it keeps the 1 CSS pixel instead and is pictured whole (`aPageOfTwoWidthsKeepsItsLayout`). So is one in a
+view wider or higher than its window can be, 4096 pixels (`aVeryLargeViewIsDrawnToItsEnd`): such a view does not show what the
+page has scrolled to. Not done: a page wider than the display in a HorizontalScrollView is still one picture from its top up
+to 16000 pixels, as its right side would be missing otherwise (`aWideAndLongPageKeepsItsRightSide`); a page that loses its
+long part by script, without a load, and keeps such a `100vh` part stays as long as that; a `wrap_content` page that fits in
+height but is wider than its view is still drawn from its left edge. A page whose height is partly the view's is asked for its
+own again when there is more room (`aViewThatGetsMoreRoomIsMeasuredAgain`), and every page longer than its view at another
+width (`aViewOfAnotherWidthIsMeasuredAgain`), and while the window is higher for a tap nothing is measured
+(`aTapDoesNotChangeTheLayout`). A page that keeps switching, as its script answers a new height a while later, is pictured
+whole from its top after three switches within five seconds of each other, until the next page or another width
+(`aPageThatChangesLateKeepsItsLayout`). Not done: a page that had been scrolled in a view that then shows all of it keeps its
+own scroll position. A page that grows is longer than its view until the next layout, also where there is room or no end to it
+(a ScrollView): `Page.room` tells whether the last layout gave the view the page's height, and only where it did not is the
+page laid out for the view's (`aPageThatAddsToItselfIsNotResized`). What the user does starts the count of switches again.
+
 ## Input
 What a view gets as a MotionEvent or KeyEvent goes to the page, so control commands, the window, Espresso, UiAutomator and
 `adb shell input` all take one way. Chromium's behaviour was read from its source (GestureDetector, AwScrollOffsetManager,
