@@ -39,7 +39,8 @@ import java.util.function.Supplier;
 /**
  * What a watch shows when no app is in front ({@code --launcher}): a watch face with the time, the list of the app's
  * launcher activities, its notifications ({@link WearNotifications}), its tiles ({@link WearTiles}) and
- * the choice of its watch faces ({@link WearWatchFaces}), one of which can take the place of the time. Nothing here is loaded without the option, or before the app is left.
+ * the choice of its watch faces ({@link WearWatchFaces}), one of which can take the place of the time. Without the option none of it is
+ * shown, and only a {@code watchface} command loads this class, to ask which face is the watch's.
  *
  * <p>It is a window, not an activity: the app's activities are stopped below it, as they are for `home` without the option,
  * and the app's lifecycle callbacks see nothing of it. Host draws it and sends it input as it does any window, so `tap`,
@@ -123,6 +124,7 @@ final class WearHome {
 
   /** One of the app's tiles, or a widget in CONTAINER, -1 for the one it prefers. */
   void show(ComponentName which, int container) {
+    WearTiles.bringBack(which);
     lastTile = which;
     lastContainer = container;
     show(TILES);
@@ -193,8 +195,10 @@ final class WearHome {
     if (tile != null) tile.close();
     tile = null;
     List<ComponentName> tiles = which.equals(TILES) ? WearTiles.carousel(app) : List.of();
-    // `tile show` brings one back that was taken away.
-    if (which.equals(TILES) && lastTile == null) lastTile = tiles.isEmpty() ? null : tiles.get(0);
+    if (which.equals(TILES) && !tiles.contains(lastTile)) {
+      lastTile = tiles.isEmpty() ? null : tiles.get(0);
+      lastContainer = -1;
+    }
     if (which.equals(TILES) && lastTile == null) which = FACE;
     boolean own = which.equals(FACE) && picked != null;
     if (own && live != null && app.getResources().getConfiguration().diff(madeFor) != 0) dropFace();
