@@ -24,10 +24,10 @@ final class Vm {
     @Override public boolean equals(Object other) {
       return this == other || data instanceof Data && other instanceof Obj o && o.type.equals(type) && data.equals(o.data);
     }
-    @Override public int hashCode() { return data instanceof Data value ? value.hashCode() : System.identityHashCode(this); }
+    @Override public int hashCode() { return data instanceof Data value ? value.hashCode() : Header.hash(this); }
     @Override public String toString() {
       if (data instanceof Throwable || data instanceof Data || type.equals("Ljava/io/File;") && data != null) return data.toString();
-      return data instanceof CharSequence s ? s.toString() : binary(type) + "@" + Integer.toHexString(System.identityHashCode(this));
+      return data instanceof CharSequence s ? s.toString() : binary(type) + "@" + Integer.toHexString(Header.hash(this));
     }
   }
 
@@ -182,6 +182,7 @@ final class Vm {
     entries.add(links[links.length - 1]); // The framework kit is never replaceable by a guest path.
     path = entries.toArray(DexLinks[]::new);
     absentClasses.clear();
+    path = path.clone(); // whatever was looked up by name in between and found absent is asked for again (named)
   }
 
   DexLinks links(DexFile dex) {
@@ -636,8 +637,7 @@ final class Vm {
     if (root == null && receiver == null && missing(owner) && !(instrumentation != null && InstrumentationApi.handles(owner)))
       throw new Thrown(new NoClassDefFoundError(binaryName(owner)));
     if (root != null) {
-      DexMethod m = root.declared(k);
-      if (m == null && receiver != null && !name.equals("<init>")) m = root.defaultMethod(k);
+      DexMethod m = named(root, k, receiver != null);
       if (m != null) {
         if (m.isStatic() != (receiver == null)) throw new Thrown(new IncompatibleClassChangeError(key));
         if (receiver == null) m.owner.initialize();
@@ -667,7 +667,7 @@ final class Vm {
           if (text != Platform.MISSING) return text;
         }
         if (obj.data instanceof GuestThreads.State s) return "Thread[" + s.name + "," + s.priority + ",main]";
-        if (HostApi.boot(owner)) return binaryName(obj.type) + "@" + Integer.toHexString(System.identityHashCode(obj));
+        if (HostApi.boot(owner)) return binaryName(obj.type) + "@" + Integer.toHexString(Header.hash(obj));
       }
     }
     if (framework(owner)) {
@@ -675,7 +675,7 @@ final class Vm {
       catch (UnsupportedOperationException e) {
         // Every object prints as something. Platform classes with text of their own answer before this.
         if (receiver == null || !key.equals("toString()Ljava/lang/String;") || e.getMessage() == null || !e.getMessage().endsWith("." + key)) throw e;
-        return binaryName(type(receiver)) + "@" + Integer.toHexString(System.identityHashCode(receiver));
+        return binaryName(type(receiver)) + "@" + Integer.toHexString(Header.hash(receiver));
       }
     }
     if (caller != null && caller.startsWith(GuestDex.PREFIX)
@@ -689,6 +689,22 @@ final class Vm {
       return GuestClass.forLoader(this, args[0], true, loaders.defining(caller));
     if (receiver == null && owner.equals(Handles.STATICS) && name.equals("lookup") && caller != null) return Handles.lookup(caller);
     return Core.invoke(this, owner, name, descriptor, k.params, receiver, args);
+  }
+
+  /** The method of the APK that a call by name reaches in a class, or null when the platform answers. A new path may add an interface. */
+  private record Named(DexLinks[] path, DexClass root, MethodKey key, boolean instance, DexMethod method) {}
+  private final Named[] named = new Named[1024];
+
+  /** The framework calls the same few hundred again and again, most of which the app does not have: that took every class and interface above. */
+  private DexMethod named(DexClass root, MethodKey k, boolean instance) {
+    int at = (root.id ^ k.id) >>> 22;
+    Named known = named[at];
+    DexLinks[] now = path;
+    if (known != null && known.root == root && known.key == k && known.instance == instance && known.path == now) return known.method;
+    DexMethod m = root.declared(k);
+    if (m == null && instance && !k.name.equals("<init>")) m = root.defaultMethod(k);
+    named[at] = new Named(now, root, k, instance, m);
+    return m;
   }
 
   /** Runs a DEX method with boxed words and boxes its result. */
