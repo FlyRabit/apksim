@@ -16,6 +16,9 @@ import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.webkit.DownloadListener;
+import android.webkit.JsDialogHelper;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
 import android.webkit.ValueCallback;
 import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
@@ -127,6 +130,7 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
   private int contentWidth;  // CSS pixels
   private int contentHeight;
   private boolean loading;
+  private boolean within;    // it stays in the document there is
   private boolean started;   // WebKit has begun with it: what it said before that was of the page there was
   private boolean committed; // its page is the one there
   private boolean stopping;  // by stopLoading()
@@ -312,7 +316,7 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
     form = pageForm = 0;
     pageAt = null;
     loading = undrawn = shown = started = committed = unfinished = false;
-    deciding = 0;  // webview.m answers what is open
+    deciding = dialog = 0;  // webview.m answers what is open
     coming = null;
     target = next = null;
     text = null;
@@ -346,6 +350,7 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
   private void arrive() {
     BrowserProvider.Page was = page;
     page = arriving;
+    if (dialogOf == was) dialog = 0;  // which was.close() answers
     handled = arrivingHandled;
     arriving = null;
     Mac.answerAll(was.id());
@@ -420,10 +425,10 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
   private void busy() {
     if (page == null) return;
     boolean drawn = shown && webView.getWidth() > 0 && webView.getHeight() > 0;
-    long left = !answers.isEmpty() || inputDrawn < inputDone && drawn ? sentAt + LOST_NANOS - System.nanoTime() : 0;
+    long left = dialog == 0 && (!answers.isEmpty() || inputDrawn < inputDone && drawn) ? sentAt + LOST_NANOS - System.nanoTime() : 0;
     handler.removeCallbacks(lost);
     if (left > 0) handler.postDelayed(lost, left / 1_000_000 + 1);
-    Mac.busy(page.id(), loading && (shown || !served) || undrawn && drawn ? "a WebView page is loading" : left > 0 ? "a WebView page has input" : null);
+    Mac.busy(page.id(), dialog != 0 ? null : loading && (shown || !served) || undrawn && drawn ? "a WebView page is loading" : left > 0 ? "a WebView page has input" : null);
   }
 
   // ---------------------------------------------------------------- loading
@@ -581,11 +586,12 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
 
   private void ends(String to, Runnable anew, long form) {
     overtake();
+    dismiss();
     loads++;
     target = next;
     next = null;
     failed(to, anew, form, true);
-    started = stopping = false;
+    within = started = stopping = false;
     if (page != null) page.stop(loads, false);
   }
 
@@ -683,6 +689,8 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
   private void load(String call, byte[] data, String mime, String base, String shownUrl, String dataUrl, boolean needsWeb, long form, long item) {
     overtake();
     Set<String> handles = handles(base != null, data == null || item != 0 || call.equals("window.open"), shownUrl);
+    within = page != null && gone == null && form == 0 && handles.equals(handled) && within(call, base != null, shownUrl, item);
+    if (!within) dismiss();
     if (page == null) {
       handled = handles;
     } else if (handles.equals(handled)) {
@@ -729,6 +737,14 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
     if (!dev.apksim.HostOs.MAC && form != 0) Mac.armPost(loader().id(), form);
     loader().load(new BrowserProvider.LoadRequest(loads, data, mime, base, settings.getUserAgentString(), script(), settings.getJavaScriptEnabled(), dark(), form, item, gone != null, sent,
         settings.getDefaultTextEncodingName()));
+  }
+
+  /** Whether WebKit gets there in the document it shows: to an entry of the same one, or a #place in it. */
+  private boolean within(String call, boolean text, String to, long item) {
+    if (item != 0) return next != null && next != history.current() && next.document == documents;
+    if (!call.equals("loadUrl") || text || pageDataUrl != null || pageAt == null || to.indexOf('#') < 0) return false;
+    String there = written(pageAt), asked = written(to);
+    return !asked.equals(there) && withoutPlace(asked).equals(withoutPlace(there));
   }
 
   /** What runs in each document before its own scripts. */
@@ -1232,8 +1248,9 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
           .setPrimaryClip(android.content.ClipData.newPlainText(null, s[0]));
       case Mac.EV_TAKE_FOCUS -> moveFocus(n[2] != 0 ? View.FOCUS_LEFT : View.FOCUS_RIGHT, n[2] != 0 ? View.FOCUS_UP : View.FOCUS_DOWN);
       case Mac.EV_DIALOG -> {
-        if (n[2] != 0) page.answerBridge(n[2], null);
-        KnownGaps.used("webview-dialogs", s[0] + "() in a page");
+        if (n[2] == 0) KnownGaps.used("webview-dialogs", s[0] + " in a page");
+        else if (!arrives && (gone != null || loading && !started && !within)) page.answerBridge(n[2], null);  // of the page behind an error page, or of one the app's load is about to replace, and which holds it up
+        else dialog(arrives ? arriving : page, n[2], s[0], s[2], s[3], s.length > 4 && !s[4].isEmpty() ? s[1] : dialogAddress());
       }
       case Mac.EV_CRASHED -> {
         System.err.println("[apksim] webview: " + (n[2] != 0 ? "no page can be shown: " + s[0] : "the page's process ended"));
@@ -1511,6 +1528,75 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
     view.setMeasuredDimension(width, height);
   }
 
+  // ---------------------------------------------------------------- alert, confirm, prompt
+
+  private BrowserProvider.Page dialogOf;
+  private long looking;  // the page whose tree is on its way, 0: none
+  private long dialog;  // the one that is open, 0: none. Its page's scripts wait, and with them everything asked of the page
+
+  /** The app loads something else, for which WebKit would wait until the dialog is answered. Chromium cancels it too. */
+  private void dismiss() {
+    if (dialog == 0) return;
+    long call = dialog;
+    dialog = 0;
+    if (looking == dialogOf.id()) Mac.telling(looking, true);
+    dialogOf.answerBridge(call, null);
+  }
+
+  private void answered(BrowserProvider.Page of, long call, String type, JsResult r) {
+    if (dialog == call) {
+      dialog = 0;
+      if (looking == dialogOf.id()) Mac.telling(looking, true);
+      if (!answers.isEmpty()) sentAt = System.nanoTime();  // the input that raised it goes on now
+    }
+    of.answerBridge(call, !r.getResult() ? null : type.equals("prompt") ? java.util.Objects.requireNonNullElse(((JsPromptResult) r).getStringResult(), "") : "");
+    busy();
+  }
+
+  /** The page's: of a text the app gave a base address, that one, and not the one it gave for the history. */
+  private String dialogAddress() {
+    if (pageUrl == null) return "about:blank";
+    return pageDataUrl != null && pageAt != null && !scheme(pageAt).equals("data") ? pageAt : pageUrl;
+  }
+
+  /** As WebContentsClientAdapter: the app's WebChromeClient first, then the framework's own dialog; without either it is cancelled. */
+  private void dialog(BrowserProvider.Page of, long call, String type, String message, String text, String at) {
+    dialog = call;
+    dialogOf = of;
+    Mac.telling(of.id(), false);  // it does not before the answer
+    busy();
+    JsPromptResult result = new JsPromptResult(r -> {
+      if (Looper.myLooper() == Looper.getMainLooper()) answered(of, call, type, r);
+      else Mac.onMain(() -> answered(of, call, type, r));
+    });
+    if (chrome == null) {
+      result.cancel();
+      return;
+    }
+    boolean taken = switch (type) {
+      case "alert" -> chrome.onJsAlert(webView, at, message, result);
+      case "confirm" -> chrome.onJsConfirm(webView, at, message, result);
+      default -> chrome.onJsPrompt(webView, at, message, text, result);
+    };
+    if (taken) return;
+    int kind = switch (type) {
+      case "alert" -> JsDialogHelper.ALERT;
+      case "confirm" -> JsDialogHelper.CONFIRM;
+      default -> JsDialogHelper.PROMPT;
+    };
+    android.content.Context activity = webView.getContext();
+    while (!(activity instanceof android.app.Activity) && activity instanceof android.content.ContextWrapper w) activity = w.getBaseContext();
+    try {
+      if (activity instanceof android.app.Activity) {
+        new JsDialogHelper(result, kind, text, message, at).showDialog(activity);
+        return;
+      }
+    } catch (android.view.WindowManager.BadTokenException e) {
+      // it is cancelled, as without an activity
+    }
+    result.cancel();
+  }
+
   // ---------------------------------------------------------------- input, on its way to the page
 
   static final int INSERT = 0, COMPOSE = 1, KEEP = 2;  // webview.m, nativeText
@@ -1589,15 +1675,17 @@ final class SimWebView implements java.lang.reflect.InvocationHandler {
   void look(String script, ValueCallback<String> then) {
     if (page == null) return;
     long id = page.id();
-    Mac.telling(id, true);
+    looking = id;
+    Mac.telling(id, dialog == 0);
     Mac.evaluate(page, script, true, r -> {
+      if (looking == id) looking = 0;
       Mac.telling(id, false);
       then.onReceiveValue(r);
     });
   }
 
   boolean treeAwaited() {
-    return page != null && shown && tree.awaited();
+    return page != null && shown && dialog == 0 && tree.awaited();
   }
 
   /** What the page shows; without one, the view has its own node alone. */
