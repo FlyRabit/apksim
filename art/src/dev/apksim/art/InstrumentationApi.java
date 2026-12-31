@@ -20,7 +20,11 @@ final class InstrumentationApi {
   private Obj activityMonitor, applicationMonitor, intentMonitor;
   private final Obj testContext = new Obj("Landroid/content/Context;");
   private Obj arguments;
+  private volatile Thread tester;
+  static boolean isTester(Vm vm) { return vm.instrumentation != null && vm.instrumentation.tester == Thread.currentThread(); }
   private final BlockingQueue<FutureTask<Object>> requests = new LinkedBlockingQueue<>();
+  /** Puts the permissions back that the run started with (Permissions.keep). */
+  Runnable grants;
   private ExecutorService tests;
   final ArtManifest manifest;
   final Resources test;
@@ -180,6 +184,8 @@ final class InstrumentationApi {
     if (owner.equals("Lorg/junit/Assert;") || owner.equals("Lorg/junit/Assume;")) return assertion(vm, k, args);
     switch (k.text()) {
       case "<init>()V" -> { return null; }
+      case "equals(Ljava/lang/Object;)Z" -> { return receiver == args[0] ? 1 : 0; }
+      case "hashCode()I" -> { return Header.hash(receiver); }
       case "addMonitor(" + MONITOR + ")V" -> { monitors.add((Obj) args[0]); return null; }
       case "removeMonitor(" + MONITOR + ")V" -> { monitors.remove(args[0]); return null; }
       case "onStartActivity(Landroid/content/Intent;)" + RESULT -> { return null; } // no interception by default
@@ -252,6 +258,7 @@ final class InstrumentationApi {
       api.tests = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "apksim-art-instrumentation");
         t.setDaemon(true);
+        api.tester = t;
         return t;
       });
       vm.threads.track(api.tests);
@@ -283,6 +290,7 @@ final class InstrumentationApi {
         if (task != null) task.run();
       }
       await(completion);
+      vm.threads.checkFailure(); // of what the test did not wait for
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("interrupted during instrumentation", e);
@@ -305,6 +313,47 @@ final class InstrumentationApi {
     vm.instrumentation.requests.add(task);
     return await(task);
   }
+
+  /**
+   * As main, but null when the main thread has not finished it within this time. What it has not begun by then does not run;
+   * what it is in the middle of goes on. An exception from there is the app's failure, and the answer null. An interrupt is kept for afterwards.
+   */
+  static Object main(Vm vm, Supplier<Object> action, long nanos) {
+    var stage = new java.util.concurrent.atomic.AtomicReference<>(Stage.WAITS);
+    FutureTask<Object> task = new FutureTask<>(() -> {
+      if (!stage.compareAndSet(Stage.WAITS, Stage.RUNS)) return null;
+      try {
+        Object result = action.get();
+        stage.compareAndSet(Stage.RUNS, Stage.OVER);
+        return result;
+      } catch (RuntimeException | Error e) {
+        // The app's failure on its own thread, which a test must not catch.
+        vm.threads.fail(e);
+        stage.compareAndSet(Stage.RUNS, Stage.OVER);
+        return null;
+      }
+    });
+    vm.instrumentation.requests.add(task);
+    long end = System.nanoTime() + Math.max(0, nanos);
+    boolean interrupted = false;
+    try {
+      while (true) try {
+        task.get(Math.max(0, end - System.nanoTime()), TimeUnit.NANOSECONDS);
+        break;
+      } catch (InterruptedException e) {
+        interrupted = true;
+      } catch (java.util.concurrent.TimeoutException e) {
+        if (stage.compareAndSet(Stage.WAITS, Stage.LEFT) || stage.compareAndSet(Stage.RUNS, Stage.LEFT)) return null;
+        break; // it has just ended
+      } catch (ExecutionException e) {
+        break;
+      }
+      return await(task);
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
+    }
+  }
+  private enum Stage { WAITS, RUNS, OVER, LEFT }
 
   static Object await(Future<?> task) {
     try { return task.get(); }

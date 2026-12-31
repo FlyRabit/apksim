@@ -1082,15 +1082,45 @@ loses events after the 1,024-event prefix reports overflow if nothing matched in
 `Text.editKey` uses the text locale's word iterator for Ctrl with Left or Right. Shift keeps the
 selection anchor. The JDK and Android ICU can choose different boundaries.
 
-**ART: a guest for each test, and nothing left of it.** A run on ART makes a new `Vm` for each test in one process, so whatever
-keeps a finished one fills the heap: the sample's suite ran out about every 110 tests, and its process started again. Three
+**ART: tests share an app, and one that fails there gets its own.** `InstrumentationRun` keeps the guest from test to test and
+class to class: starting an app for each took over half of a large app's run. After each test `leave` closes its activities; a guest is
+replaced when that fails, when a heap pool is over half full after a collection, and for a class with class fixtures
+(their static state starts and ends with the class). `LeftBehindTest` covers both kinds and a test that always fails. What an earlier test left behind must fail no test, so a failure in a
+used guest is not told: the test runs once more in a new one ("failed after other tests or skipped time: again in an app of its
+own, in real time"). The same goes for a failure after skipped time (below), which a worker thread may have needed. A test
+that passes only because of an earlier one is not found, as on a phone. Runtime
+permissions go back to what they were before the first test (`Permissions.keep`), as on the default engine: a test that asks for
+one that an earlier test was given would skip itself, and a skipped test is not run again. A guest for each test stays with `-e apksimFreshApp true`,
+with dependency records, service plugins, a network replay and declared processes. The sample's 2,090 tests have the same results
+either way, with 5 run again, for 236 CPU seconds instead of 362.
+
+**ART: the test clock skips idle time** (`Framework.skipsIdle`, off with `--realtime-clock` and with declared processes, which share
+an uptime). Uptime is `System.nanoTime` plus what was skipped, so it runs on by itself and jumps only where a test waits:
+`TestLooperManager.next` (Espresso and Compose) goes to the next message if that is due within a second (their own timeouts lie
+further ahead), a frame that a test on the main thread waits for is due at once, and `SystemClock.sleep` on the test's thread goes from one
+due thing to the next, on any looper, until its time is over. A sleep on the main thread skips all of it; any other thread waits for
+the time to come. UiAutomator's own polls (`WaitMixin`, `UiObject`) sleep for real, since they wait for the app's workers
+(`UiaEngineTest#aWaitGivesAWorkerTheTimeItNeeds`). While the test's thread computes or sits in a latch, time is real: an
+animation does not run ahead of it. No time is skipped where a failed test has no second run (a class with class fixtures, a replay,
+dependency records, service plugins). A crash of the app during a skipped sleep fails the test even if the test catches everything. `SkippedTimeTest`, both engines; `BleTest`'s 40 s wait takes 5 s.
+With both, a large app's three suites went from 73, 243 and 437 s to 36, 44 and 187 s (the default engine: 9, 20 and 76 s; what
+is left is the engine's own work in a new process, not waiting).
+
+**ART: nothing left of a finished guest.** A run makes many `Vm`s in one process, so whatever
+keeps a finished one fills the heap: the sample's suite ran out about every 110 tests, and its process started again. Four
 things kept them. Compiled methods were `ClassOption.STRONG` hidden classes, which live as long as the engine and whose constants
 name the guest (`CallShapes.lasting` is false in a test run, as it was in a standby). The main thread's `GuestStack` frames
 were in a thread local (weak now). The JDK's cleaner has a single-thread executor until its `shutdown()` is called, which
-`shutdownNow()` is not. After 100 tests 32 to 43 MB are in use, where 60 tests had left 329 MB, and no process ends
+`shutdownNow()` is not. And the main thread's state in the ARM64 libraries' runtime (`ArmRuntime.State`) was in a thread local,
+which showed only with an app whose tests run native code: a large app's processes ran out of 544 MB after 25 tests (weak now;
+12 tests leave 109 MB of heap where they left 1.1 GB; `HostArmTest`). After 100 tests 32 to 43 MB are in use, where 60 tests had left 329 MB, and no process ends
 early any more (15 did, in 20 minutes with four shards; eight shards now take under 3). To find the next one: a heap dump shows no path to a guest that only a
 class holds (its loader, class data and compiled code are not in it), so compare `GC.class_histogram`'s `dev.apksim.art.Vm`
 with what the dump reaches. `scripts/art-suite-check.py` fails when a process dies.
+
+**An APK that tests itself** (a library's test APK, whose `<instrumentation>` targets its own package) is given as both the app and the
+test APK, by one path or as two copies. ART adds its DEX files once: twice, each class was a duplicate and no test was found
+(`manifest-fixture-self-test.apk` in `InstrumentationTest`).
 
 With the debug Compose APKs built, `python3 scripts/art-guest-check.py` checks the identity and
 outcome of each selected AndroidX test and verifies a child process starts for the remote provider.

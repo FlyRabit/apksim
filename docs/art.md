@@ -60,14 +60,21 @@ select one. The interpreter runs guest DEX, including JUnit 4 rules, parameteriz
 custom runners. For test APKs without JUnit in their DEX, the built-in runner supports one public
 static `@ClassRule` field declared as `ExternalResource`. Other rules require bundled JUnit.
 Discovery alone does not exercise a test. Unsupported calls and failed assertions
-fail the run. A fresh guest normally starts for each method. Tests with class fixtures can share a guest.
+fail the run. Tests share one app process, with its data, as on a phone. Each starts with the permissions the run started with. A test that fails in an app which has run
+other tests, or after skipped time (below), runs once more in an app of its own and in real time, and only that result counts (the log says so). That is not done for a class with class
+fixtures, or with `--replay`, dependency records or service plugins. A class with class fixtures
+gets a process for itself. `-e apksimFreshApp true` gives every test its own.
+
+A test run's clock skips time in which the app has nothing to do, as on the default engine: `SystemClock.sleep(30_000)`
+takes no time, and the timers due meanwhile run in order. `System.nanoTime`, `Thread.sleep`, network and media stay real.
+`--realtime-clock` turns the skipping off. So does anything above that rules out a second run.
 The main looper can be driven by Espresso. UiAutomator can inspect views and virtual
 nodes, rotate the display, set text and send keys and gestures. Espresso can inject Back while it drives
 the main looper. UiAutomation can capture the display and returns null if a secure window is visible.
 Gaps remain in AndroidX test APIs and accessibility events. Instrumentation takes seed files but
 does not write to a persistent slot.
 
-Each fresh test guest inherits `--timezone`, `--clock` and `--anim-scale`. Launch broadcasts run after application
+Each test guest inherits `--timezone`, `--clock` and `--anim-scale`. Launch broadcasts run after application
 startup. A bundle's `repro.sh` uses the recorded options and skips new defaults. On macOS an ignored saved
 `--no-sandbox` stays ignored during replay.
 
@@ -81,7 +88,8 @@ ART instrumentation supports the following reporting and scheduling options.
   Output files go under `DIR/googletest/test_outputfiles`. The default root is `cache/test-outputs`
   in the state folder. Use a dedicated directory without symbolic links.
 - JUnit run listeners named by `-e listener` or added by the runner's `onCreate`. Each guest is a run of its own,
-  so a listener usually hears a run start and finish around every test, as under Android Test Orchestrator.
+  and a listener hears a new run start when a test gets an app of its own. The first try of a test that runs again is told as
+  an assumption failure.
   A missing or throwing listener cancels the run with `INSTRUMENTATION_CODE: 0` and a diagnostic.
   Tests keep their individual results.
 - `--record-deps FILE` and `--affected-by FILE` for [affected tests](affected-tests.md). Record
@@ -297,7 +305,7 @@ The same APK also has a View-based screen at `--activity SecondActivity` and a t
   where an empty answer could pass a test.
   Menus, dialogs, bottom sheets, date pickers and `AndroidView` work in the apps tried. Taps, flings and animations take real
   time, so wait for a change before checking for it. Compose costs time and memory here: see [Measuring it](#measuring-it).
-- `android.os.FileObserver` reports changes the app makes to its own files. Windows added through `WindowManager` must belong
+- `android.os.FileObserver` and `java.nio.file.WatchService` report changes the app makes to its own files. Windows added through `WindowManager` must belong
   to an activity. Its dialogs share its activity token. A panel needs a parent window token.
   Overlays above other apps are refused, as without the permission on a phone.
 - The built-in keyboard offers one layout for the device locale. A focused window can have an active
@@ -403,7 +411,8 @@ The same APK also has a View-based screen at `--activity SecondActivity` and a t
 - An app can register SDK sandbox interfaces and preference key names. Loading an SDK reports
   that the sandbox is disabled. No third-party SDK process starts or receives app data.
 - Credential Manager has no provider: a sign-in request hears that there are no credentials. `HttpEngine` sends its requests
-  over HTTP/1.1, without a cache or two-way streams. A `PdfDocument` is written with each page as a picture.
+  over HTTP/1.1, without a cache or two-way streams. A `PdfDocument` is written with each page as a picture. `PdfRenderer` shows
+  pages on a Mac, through PDFKit, without a page's text, links or form fields as data.
 - `--network record FILE.har`, `--network replay FILE.har`, `--network-inspect`, `--network-host` and
   `--network-trust` work across `HttpURLConnection`, OkHttp, raw sockets, native sockets and `--webview on`.
   Replay supports `--network-match`, `--network-loose`, `--network-redact`, `--network-ignore-header`,
