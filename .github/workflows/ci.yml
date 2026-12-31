@@ -945,7 +945,7 @@ jobs:
           github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
           vars[format('MAC_NATIVE_{0}_{1}_{2}', github.event.pull_request.head.sha,
                       github.run_attempt == '1' && 'NEW' || github.run_id, github.run_attempt)] || 'macos-15' }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - name: Cache JDK 24
@@ -1005,6 +1005,9 @@ jobs:
       - name: ART runs an ARM64-only APK's libraries on the processor
         if: ${{ !cancelled() }}
         run: python3 scripts/art-arm64-check.py
+      - name: ART runs the sample's whole test suite, against the list of what fails there
+        if: ${{ !cancelled() }}
+        run: python3 scripts/art-suite-check.py
       - name: ART WebView file and navigation callbacks
         if: ${{ !cancelled() }}
         run: python3 scripts/art-guest-check.py --webview-callbacks-only
