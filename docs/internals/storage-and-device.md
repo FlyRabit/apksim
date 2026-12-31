@@ -352,6 +352,30 @@ live changes. DataSlotTest covers both restarts, repeated opens, corrupt images 
   Running instances only (seeded in `Host` after `SlotDevice.take`). The test app's `apksim://slot` shows
   `/sys/devices/apksim-test/state` ("sysfs: 1") with a Reread button.
 
+## Resources on ART
+
+`Resources` reads values, `Table` one `resources.arsc`, `Themes` the attributes.
+
+- **Sets.** The app has one APK (`Source`). An `AssetManager` that the app makes has its own list (`Assets`), which
+  `addAssetPath` fills: plug-ins, skins and Compose previews read other APKs this way. Of two that have a resource the first added
+  gives it, of two that have an asset file the last. A string's index names its table too: each table starts at a base of its own.
+- **Scopes.** Resources for another configuration, density or set carry a `Scope`. `Framework.inScope` puts the receiver's in force
+  for the time of a call (`Resources.enter`, `leave`), so code further in asks `vm.resources` and gets the right values. A theme and an
+  array keep theirs (`Contexts.keep`). A call on a view is in no scope: what takes a resource's ID there uses `Contexts.within` or
+  the theme (`Attrs.drawable`).
+- **An app's own `getResources`** (AppCompat, a library's wrapper) is asked only for the calls that Android answers with it
+  (`Contexts.READS`). Asking earlier makes the resources too early, and AppCompat then refuses the night's configuration.
+- **Merged styles** are kept for the last three configurations. The current one is compared, not hashed: hashing the
+  configuration for each lookup cost 3 % of a launch.
+- **A theme copied to resources with other APKs** (`setTo`) keeps the platform's attributes whose values mean something there: no
+  reference to the other APK and none of its strings.
+- **Nine-patches** of a lower density keep their pixels and are enlarged when drawn, from target 28 as on Android, so that the
+  fixed edge's colour does not run into the stretched middle.
+- **The platform's strings** that an app can name are in `framework.zip` in every language (55 KB), its other texts in English only.
+  The languages are written as sparse types, which list the few entries they have.
+- Checked by `ResourcesUpgradeTest` and `ThemesUpgradeTest`, and by 16 apps' first screens against the build before.
+- Not done: overlays, `ResourcesLoader`, the layout as a value's source (`getSourceResourceId` answers the default for an attribute of the tag).
+
 ## Data slots in the standalone DEX interpreter
 
 `--engine art --data-slots NAME` takes the first unlocked `NAME-N` starting at zero. `DataSlot`
@@ -469,3 +493,21 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
   asks the system, and uses that library only for requests such as restore credentials, for which it finds no Play services here. `scripts/credentials-check.py`. Not done: an app's own
   `CredentialProviderService` is not asked, and `isEnabledCredentialProviderService` is false.
 - `ViewConfiguration.hasPermanentMenuKey()` is false (`ShadowSimViewConfiguration`), as on every device with a navigation bar.
+
+## XML on ART
+
+`GuestDocuments` gives an app the JDK's parsers and transformer, less what they would do for this process:
+- **External DTDs and entities** are not fetched, as Android's parsers fetch none, and XInclude and a DOM factory's attributes are
+  refused as Android's factories refuse them.
+- **A stylesheet cannot call Java** (`FEATURE_SECURE_PROCESSING`; JDK 17 allows it by default). The `javax.xml.accessExternal*`
+  properties in `art/jvm.options` refuse what a document or stylesheet names.
+- **What has only an address** (an `InputSource`, `StreamSource` or `StreamResult`, also from an app's `URIResolver`) keeps it until it is
+  read or written, and is then opened through the app's storage and network (`opened`, `source`, `result`), so network replay
+  sees it. A reader the app wrote gets the address as it is, whatever its scheme. A filter it
+  wrote over one of the JDK's gets an opened stream where the address leads to one. What `TransformerHandler.setResult` opens is not closed.
+- **`SchemaFactory`** finds nothing, as on Android, unless the app brings Xerces. The default engine's works.
+- `android.sax` is the kit's.
+
+Checked by `JavaxXmlTest`, with a stylesheet that calls Java only on the JDK. Not done: `LSParser.parseURI` and
+`LSSerializer.writeToURI` (DOM level 3) still open addresses themselves, inside the Mac sandbox; and Android's own classes and words
+(`org.apache.harmony.xml`, expat's messages and columns), which about 25 of the sample's tests ask for (`scripts/art-suite-known.txt`).

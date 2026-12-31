@@ -39,6 +39,7 @@ final class InstrumentationApi {
     // when both packages use 0x7f. The archive is the launcher's test APK, never a guest path.
     test = new Resources(guest);
     test.configure(apk, locale);
+    test.path = "/data/app/" + testPackage + "/base.apk";
     manifest.resources = id -> {
       var value = test.resolve(id, 0);
       return value == null ? 0 : value.data();
@@ -50,12 +51,13 @@ final class InstrumentationApi {
     arguments = Extras.peer(extras);
     testContext.data = new Dynamic.Target() {
       public boolean matches(String key) {
-        return key.equals("getPackageName()Ljava/lang/String;") || key.equals("getResources()Landroid/content/res/Resources;")
+        return key.equals("getPackageName()Ljava/lang/String;") || key.equals("getPackageCodePath()Ljava/lang/String;") || key.equals("getPackageResourcePath()Ljava/lang/String;") || key.equals("getResources()Landroid/content/res/Resources;")
             || test.handles("Landroid/content/Context;", key, testContext, null);
       }
       public Object call(Vm vm, String key, Object[] words) {
         return switch (key) {
           case "getPackageName()Ljava/lang/String;" -> testPackage;
+          case "getPackageCodePath()Ljava/lang/String;", "getPackageResourcePath()Ljava/lang/String;" -> test.path;
           case "getResources()Landroid/content/res/Resources;" -> resources;
           default -> test.lookup(resources, key, java.util.Arrays.copyOfRange(words, 1, words.length));
         };
@@ -202,7 +204,12 @@ final class InstrumentationApi {
            "sendStringSync(Ljava/lang/String;)V", "sendPointerSync(Landroid/view/MotionEvent;)V",
            "sendTrackballEventSync(Landroid/view/MotionEvent;)V" -> { return TestInput.send(vm, k.name, args[0]); }
       case "runOnMainSync(Ljava/lang/Runnable;)V" -> {
-        return main(vm, () -> vm.call(args[0], "run", "()V"));
+        // A message like any other: what was posted before it runs first. Compose's test clock steps in one, and the
+        // state that the test wrote just before is told in the message ahead of it.
+        if (vm.threads.isMain() || app.loopers.held()) return main(vm, () -> vm.call(args[0], "run", "()V"));
+        FutureTask<Object> task = new FutureTask<>(() -> vm.call(args[0], "run", "()V"));
+        app.loopers.postMain(task);
+        return await(task);
       }
       case "waitForIdleSync()V" -> {
         return main(vm, () -> { idle(vm); return null; });
@@ -233,6 +240,8 @@ final class InstrumentationApi {
    * instrumentation thread has no Looper. It may block waiting for an activity, binder or view callback. */
   static void test(Vm vm, Runnable body) { test(vm, body, 0); }
 
+  private static final FutureTask<Object> WAKE = new FutureTask<>(() -> null);
+
   /** {@code finishSeconds}: how long the body may still run after a failure on the app's thread. */
   static void test(Vm vm, Runnable body, int finishSeconds) {
     // Standalone fixtures linked against the simulator's small assertion API share the UI thread,
@@ -247,19 +256,30 @@ final class InstrumentationApi {
       });
       vm.threads.track(api.tests);
     }
+    // What another thread posts to the main queue ends the wait below, as a request does.
+    Runnable before = vm.wakeup;
+    vm.wakeup = () -> {
+      before.run();
+      if (api.requests.isEmpty()) api.requests.add(WAKE);
+    };
     Future<?> completion = api.tests.submit(body);
     try {
       Framework app = vm.framework;
       while (!completion.isDone()) {
         vm.threads.checkFailure();
+        boolean worked = false;
         if (!app.finished()) app.turn();
-        else if (!app.pending.isEmpty()) Launches.run(app, app.pending.remove());
-        else {
+        else if (!app.pending.isEmpty()) {
+          Launches.run(app, app.pending.remove());
+          worked = true;
+        } else {
           // A ValueAnimator belongs to its Looper even before any activity has launched.
-          app.loopers.dispatch(app.now());
+          worked = app.loopers.dispatch(app.now());
           app.animators.animateNanos(app.nowNanos());
         }
-        FutureTask<Object> task = api.requests.poll(app.finished() ? 1 : Math.min(2, app.nextDelay()), TimeUnit.MILLISECONDS);
+        // No wait after a message: a page that posts one each millisecond would fill the queue faster than it empties.
+        long wait = !app.finished() ? Math.min(2, app.nextDelay()) : worked ? 0 : 1;
+        FutureTask<Object> task = api.requests.poll(wait, TimeUnit.MILLISECONDS);
         if (task != null) task.run();
       }
       await(completion);
@@ -267,6 +287,7 @@ final class InstrumentationApi {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("interrupted during instrumentation", e);
     } finally {
+      vm.wakeup = before;
       if (finishSeconds != 0 && !completion.isDone()) try {
         completion.get(finishSeconds, TimeUnit.SECONDS);
       } catch (ExecutionException | java.util.concurrent.TimeoutException e) {
