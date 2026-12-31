@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.FutureTask;
 
 /** Verifies MediaCodec discovery, real video/audio encode-decode round trips, HEVC/VP9/Opus decode, and error paths. */
 public final class MediaCodecParityTest {
@@ -113,7 +114,26 @@ public final class MediaCodecParityTest {
     fails(IllegalArgumentException.class, () -> vm.callStatic(LIST, "getCodecInfoAt", "(I)" + CODEC_INFO, -1));
     fails(IllegalArgumentException.class, () -> vm.callStatic(LIST, "getCodecInfoAt", "(I)" + CODEC_INFO, infos.length));
     fails(IllegalArgumentException.class, () -> vm.callStatic(CODEC, "createDecoderByType", "(Ljava/lang/String;)" + CODEC, "video/av01"));
-    fails(IllegalArgumentException.class, () -> vm.callStatic(CODEC, "createEncoderByType", "(Ljava/lang/String;)" + CODEC, "audio/flac"));
+    fails(IllegalArgumentException.class, () -> vm.callStatic(CODEC, "createEncoderByType", "(Ljava/lang/String;)" + CODEC, "audio/unsupported"));
+    // Unlisted types with an identity can be named and released. They cannot be configured or found by name.
+    for (String mime : List.of("audio/flac", "video/x-vnd.on2.vp8")) {
+      Object format = mime.startsWith("audio/")
+          ? vm.callStatic(FORMAT, "createAudioFormat", "(Ljava/lang/String;II)" + FORMAT, mime, 44100, 2)
+          : vm.callStatic(FORMAT, "createVideoFormat", "(Ljava/lang/String;II)" + FORMAT, mime, 320, 240);
+      for (boolean enc : mime.startsWith("audio/") ? List.of(false, true) : List.of(true)) {
+        String name = "apksim." + mime.substring(mime.indexOf('/') + 1) + (enc ? ".encoder" : ".decoder");
+        Object codec = vm.callStatic(CODEC, enc ? "createEncoderByType" : "createDecoderByType", "(Ljava/lang/String;)" + CODEC, mime);
+        try {
+          expect(name, vm.call(codec, "getName", "()Ljava/lang/String;"));
+          expect(name, vm.call(codec, "getCanonicalName", "()Ljava/lang/String;"));
+          expect(null, vm.call(codec, "getCodecInfo", "()" + CODEC_INFO));
+          expect(null, vm.call(list, enc ? "findEncoderForFormat" : "findDecoderForFormat", "(" + FORMAT + ")Ljava/lang/String;", format));
+          fails(IllegalArgumentException.class, () -> vm.callStatic(CODEC, "createByCodecName", "(Ljava/lang/String;)" + CODEC, name));
+          fails(IllegalArgumentException.class, () -> vm.call(codec, "configure",
+              "(" + FORMAT + "Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", format, null, null, enc ? 1 : 0));
+        } finally { vm.call(codec, "release", "()V"); }
+      }
+    }
     fails(IllegalArgumentException.class, () -> vm.callStatic(CODEC, "createByCodecName", "(Ljava/lang/String;)" + CODEC, "c2.apksim.missing"));
 
     if (!MacCodecs.supported("video/avc", false)) return;
@@ -596,6 +616,8 @@ public final class MediaCodecParityTest {
     }
 
     if (MacCodecs.supported("audio/opus", false)) {
+      restartInCallback(vm);
+      releaseDuringReset(vm);
       for (String file : List.of("opus.ogg", "opus.webm")) {
         Extracted opus = extract(vm, file);
         int ch = (int) vm.call(opus.format, "getInteger", "(Ljava/lang/String;)I", "channel-count");
@@ -622,6 +644,250 @@ public final class MediaCodecParityTest {
         }
         vm.call(dec, "release", "()V");
       }
+    }
+  }
+
+  /** The first callback restarts the decoder while its original pump is still on the stack. */
+  private static void restartInCallback(Vm vm) {
+    Object dec = vm.callStatic(CODEC, "createDecoderByType", "(Ljava/lang/String;)" + CODEC, "audio/opus");
+    try {
+      Object lock = vm.get(new FieldRef(CODEC, "Ljava/lang/Object;", "pumpLock"), dec);
+      var scheduled = new FieldRef(CODEC, "Z", "pumpScheduled");
+      var slots = new ArrayList<Integer>();
+      Vm.Obj cb = Guest.callback("Landroid/media/MediaCodec$Callback;", (name, a) -> {
+        check(!vm.monitors.holds(lock), "codec held the pump lock across a callback");
+        if (name.startsWith("onError")) throw new AssertionError("error restarting from a callback");
+        if (name.startsWith("onInputBufferAvailable")) {
+          int index = (int) a[1];
+          vm.call(dec, "getInputBuffer", "(I)Ljava/nio/ByteBuffer;", index);
+          slots.add(index);
+          if (slots.size() == 1) {
+            vm.call(dec, "flush", "()V");
+            fails(IllegalStateException.class, () -> vm.call(dec, "getInputBuffer", "(I)Ljava/nio/ByteBuffer;", index));
+            vm.call(dec, "start", "()V");
+          }
+        }
+        return null;
+      });
+      Object handler = vm.construct("Landroid/os/Handler;", "(Landroid/os/Looper;)V", vm.framework.loopers.mainLooper());
+      vm.call(dec, "setCallback", "(Landroid/media/MediaCodec$Callback;Landroid/os/Handler;)V", cb, handler);
+      Object format = vm.callStatic(FORMAT, "createAudioFormat", "(Ljava/lang/String;II)" + FORMAT, "audio/opus", 48000, 1);
+      vm.call(dec, "configure", "(" + FORMAT + "Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", format, null, null, 0);
+      vm.call(dec, "start", "()V");
+      while (slots.isEmpty()) check(vm.framework.loopers.dispatch(vm.framework.now()), "no initial callback");
+      // The original pump has returned through finally. Only the new pump may clear this flag.
+      expect(List.of(0), slots);
+      expect(1, vm.get(scheduled, dec));
+      while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+      expect(List.of(0, 0, 1, 2, 3), slots);
+      expect(0, vm.get(scheduled, dec));
+    } finally {
+      vm.call(dec, "release", "()V");
+    }
+  }
+
+  private static void awaitContention(Thread caller, Thread owner, Object lock) {
+    var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+    long deadline = System.nanoTime() + 5_000_000_000L;
+    while (caller.isAlive()) {
+      var info = threads.getThreadInfo(caller.getId());
+      if (info != null && info.getLockOwnerId() == owner.getId()
+          && (lock == null || info.getLockInfo().getIdentityHashCode() == System.identityHashCode(lock))) return;
+      check(System.nanoTime() < deadline, caller.getName() + " never blocked on " + owner.getName());
+      Thread.yield();
+    }
+    // A caller that already returned or threw is checked through its FutureTask.
+  }
+
+  /** Stop reset inside the session's synchronized close, then release the same guest codec. */
+  private static void releaseDuringReset(Vm vm) throws Exception {
+    Vm.Obj dec = (Vm.Obj) vm.callStatic(CODEC, "createDecoderByType", "(Ljava/lang/String;)" + CODEC, "audio/opus");
+    var slots = new ArrayList<Integer>();
+    watchInputs(vm, dec, slots);
+    Object format = vm.callStatic(FORMAT, "createAudioFormat", "(Ljava/lang/String;II)" + FORMAT, "audio/opus", 48000, 1);
+    vm.call(dec, "configure", "(" + FORMAT + "Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", format, null, null, 0);
+    vm.call(dec, "start", "()V"); // The pending callback must not run after teardown.
+    var field = MediaCodecPeer.class.getDeclaredField("session");
+    field.setAccessible(true);
+    Object session = field.get(dec.data);
+    var reset = new FutureTask<>(() -> vm.call(dec, "reset", "()V"));
+    var release = new FutureTask<>(() -> vm.call(dec, "release", "()V"));
+    Thread first = new Thread(reset, "apksim-test-codec-reset");
+    Thread second = new Thread(release, "apksim-test-codec-release");
+    first.setDaemon(true);
+    second.setDaemon(true);
+    try {
+      synchronized (session) {
+        first.start();
+        awaitContention(first, Thread.currentThread(), session);
+        check(!reset.isDone(), "reset missed the session lock");
+        second.start();
+        awaitContention(second, first, null);
+      }
+    } finally {
+      first.join(5000);
+      second.join(5000);
+      check(!first.isAlive() && !second.isAlive(), "codec teardown stalled");
+    }
+    reset.get();
+    release.get();
+    fails(IllegalStateException.class, () -> vm.call(dec, "reset", "()V"));
+    vm.call(dec, "release", "()V");
+    while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+    check(slots.isEmpty(), "input callback after concurrent reset and release");
+    expect(0, vm.get(new FieldRef(CODEC, "Z", "pumpScheduled"), dec));
+    expect(null, dec.data);
+  }
+
+  private static MacCodecs occupyDrainedSlot() throws InterruptedException {
+    // EOS stops the process. Its slot becomes available when the OS reports the exit.
+    long until = System.nanoTime() + 5_000_000_000L;
+    for (;;) {
+      try {
+        return MacCodecs.open("audio/opus", false, 0, 0, 0, 0, 0, 0, 0, 48000, 1, false, null, null, 0, false);
+      } catch (IllegalStateException busy) {
+        if (System.nanoTime() >= until) throw busy;
+        Thread.sleep(10);
+      }
+    }
+  }
+
+  private static void watchInputs(Vm vm, Object decoder, List<Integer> slots) {
+    Object handler = vm.construct("Landroid/os/Handler;", "(Landroid/os/Looper;)V", vm.framework.loopers.mainLooper());
+    Vm.Obj cb = Guest.callback("Landroid/media/MediaCodec$Callback;", (name, a) -> {
+      if (name.startsWith("onError")) throw new AssertionError("unexpected error during Opus flush");
+      if (name.startsWith("onInputBufferAvailable")) {
+        slots.add((int) a[1]);
+        vm.call(decoder, "getInputBuffer", "(I)Ljava/nio/ByteBuffer;", a[1]);
+      } else if (name.startsWith("onOutputBufferAvailable")) {
+        throw new AssertionError("output survived Opus flush");
+      }
+      return null;
+    });
+    vm.call(decoder, "setCallback", "(Landroid/media/MediaCodec$Callback;Landroid/os/Handler;)V", cb, handler);
+  }
+
+  private static void opusPipe(Vm vm) throws InterruptedException {
+    boolean required = Boolean.getBoolean("apksim.test.requirePipeOpus");
+    if (!MacCodecs.supported("audio/opus", false)) {
+      check(!required, "the configured FFmpeg did not pass the libopus probe");
+      return;
+    }
+    try (MacCodecs decoder = MacCodecs.open("audio/opus", false, 0, 0, 0, 0, 0, 0, 0, 48000, 1, false, null, null, 960, false)) {
+      if (!decoder.getClass().getSimpleName().equals("PipeOpus")) {
+        check(!required, "expected the portable Opus backend");
+        return;
+      }
+      // A rejected packet must neither stall the pipe nor consume the first frame's pre-skip.
+      for (byte[] bad : new byte[][]{
+          new byte[255 * 255], {3}, {3, 0}, {3, 63}, {1, 0}, {2, 1}, {2, -1}, {3, 65, -1}, {3, -126, 2, 1}}) {
+        try {
+          decoder.queue(bad, 0, 0);
+          throw new AssertionError("Accepted a malformed Opus packet of size " + bad.length);
+        } catch (IllegalArgumentException expected) {}
+      }
+      byte[] silence = {(byte) 0xf8, -1, -2};
+      decoder.queue(silence, 1000, 0);
+      expect(null, decoder.poll());
+      long pts = 21000;
+      // Two 20 ms frames with equal sizes, a length field, padding or variable lengths.
+      for (byte[] pair : new byte[][]{
+          {(byte) 0xf9, -1, -2, -1, -2}, {(byte) 0xfa, 2, -1, -2, -1, -2},
+          {(byte) 0xfb, 0x42, 1, -1, -2, -1, -2, 0}, {(byte) 0xfb, (byte) 0x82, 2, -1, -2, -1, -2}}) {
+        decoder.queue(pair, pts, 0);
+        expect(3840, decoder.poll().bytes().length);
+        pts += 40000;
+      }
+      decoder.queue(silence, pts, 4);
+      MacCodecs.Packet block = decoder.poll();
+      expect(pts, block.time());
+      expect(1920, block.bytes().length);
+      expect(0, block.flags());
+      MacCodecs.Packet eos = decoder.poll();
+      expect(4, eos.flags());
+      expect(0, eos.bytes().length);
+      expect(null, decoder.poll(-1));
+      check(!decoder.room(), "Opus decoder accepted input after EOS");
+      try {
+        decoder.queue(silence, pts + 20000, 0);
+        throw new AssertionError("Queued an Opus packet after EOS");
+      } catch (IllegalStateException expected) {}
+    }
+
+    // Flush at the session limit must replace the old decoder without asking for a ninth slot.
+    var decoders = new ArrayList<Object>();
+    var inputs = new ArrayList<Integer>();
+    var retained = new ArrayList<Integer>();
+    try {
+      for (int i = 0; i < 8; i++) {
+        Object format = vm.callStatic(FORMAT, "createAudioFormat", "(Ljava/lang/String;II)" + FORMAT, "audio/opus", 48000, 1);
+        // Only a seek reads csd-2. A bad preroll buffer fails before the old decoder closes.
+        if (i >= 6) vm.call(format, "setByteBuffer", "(Ljava/lang/String;Ljava/nio/ByteBuffer;)V",
+            "csd-2", ByteBuffer.allocate((2 << 20) + 1));
+        Object dec = vm.callStatic(CODEC, "createDecoderByType", "(Ljava/lang/String;)" + CODEC, "audio/opus");
+        decoders.add(dec);
+        if (i == 1) watchInputs(vm, dec, inputs);
+        if (i == 6) watchInputs(vm, dec, retained);
+        vm.call(dec, "configure", "(" + FORMAT + "Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", format, null, null, 0);
+        vm.call(dec, "start", "()V");
+      }
+      Object dec = decoders.get(0);
+      for (int i = 0; i < 3; i++) vm.call(dec, "flush", "()V");
+      // 20 ms of silence encoded at 8 kHz (SILK) and at 48 kHz (CELT). Both must produce
+      // 960 samples immediately, even when the preceding packet used the other mode.
+      byte[] silk = {8, 11, (byte) 0xe4, (byte) 0xb9, (byte) 0xa0, (byte) 0xbc, (byte) 0x84};
+      byte[] celt = {(byte) 0xf8, -1, -2};
+      var packets = new ArrayList<Packet>();
+      for (int i = 0; i < 7; i++) packets.add(new Packet(i % 2 == 0 ? silk : celt, i * 20000L, 0));
+      var out = feedAndDrain(vm, dec, packets, false);
+      expect(3, out.size()); // The first 80 ms were seek preroll.
+      for (int i = 0; i < 3; i++) {
+        expect(80000L + i * 20000L, out.get(i).ptsUs);
+        expect(1920, out.get(i).bytes.length);
+      }
+      // Another codec has taken the drained slot. A failed replacement must stop buffer
+      // traffic until flush succeeds again, without losing the configuration for the retry.
+      try (var busy = occupyDrainedSlot()) {
+        fails(IllegalStateException.class, () -> vm.call(dec, "flush", "()V"));
+        fails(IllegalStateException.class, () -> vm.call(dec, "dequeueInputBuffer", "(J)I", 0L));
+        fails(IllegalStateException.class, () -> vm.call(dec, "dequeueOutputBuffer", "(" + INFO + "J)I", vm.construct(INFO), 0L));
+      }
+      vm.call(dec, "flush", "()V");
+      expect(3, feedAndDrain(vm, dec, packets, false).size());
+      vm.call(dec, "flush", "()V"); // Hold the first slot throughout the async checks.
+      while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+      Object async = decoders.get(1);
+      int before = inputs.size();
+      check(before > 0, "no initial Opus input callbacks");
+      vm.call(async, "queueInputBuffer", "(IIIJI)V", inputs.get(0), 0, 0, 0L, 4);
+      try (var busy = occupyDrainedSlot()) {
+        fails(IllegalStateException.class, () -> vm.call(async, "flush", "()V"));
+        fails(IllegalStateException.class, () -> vm.call(async, "start", "()V"));
+        while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+        expect(before, inputs.size());
+      }
+      vm.call(async, "flush", "()V");
+      while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+      expect(before, inputs.size());
+      vm.call(async, "start", "()V");
+      while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+      expect(2 * before, inputs.size());
+
+      // A pre-close failure must preserve issued slots and resume the suspended pump.
+      Object active = decoders.get(6);
+      int issued = retained.size();
+      check(issued > 1, "expected two live input slots");
+      vm.call(active, "queueInputBuffer", "(IIIJI)V", retained.get(0), 0, 0, 0L, 0);
+      fails(IllegalArgumentException.class, () -> vm.call(active, "flush", "()V"));
+      vm.call(active, "getInputBuffer", "(I)Ljava/nio/ByteBuffer;", retained.get(1));
+      while (vm.framework.loopers.dispatch(vm.framework.now())) {}
+      expect(issued + 1, retained.size());
+      expect(retained.get(0), retained.get(issued));
+      Object usable = decoders.get(7);
+      fails(IllegalArgumentException.class, () -> vm.call(usable, "flush", "()V"));
+      expect(7, feedAndDrain(vm, usable, packets, false).size());
+    } finally {
+      for (Object dec : decoders) vm.call(dec, "release", "()V");
     }
   }
 
@@ -736,6 +1002,7 @@ public final class MediaCodecParityTest {
     asyncSurfaceEncode(vm);
     aacRoundTrip(vm);
     hevcVp9OpusDecode(vm);
+    opusPipe(vm);
     errorPaths(vm);
     System.out.println("MediaCodec parity checks passed");
   }

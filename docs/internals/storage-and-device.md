@@ -3,6 +3,32 @@
 Agent reference notes, moved out of AGENTS.md so they are read only when needed. A section another doc or a
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
+## ART package verification
+
+`VerifiedApk` uses Google's `com.android.tools.build:apksig:9.1.1` in a private class loader.
+The resource in `art/res/dev/apksim/art/apksig.jar` is the unmodified Google Maven artifact.
+`scripts/art-check.py` checks its SHA-256, then runs `VerifiedApkTest` on the sample's fixtures.
+The caller chooses the minimum scheme. A verified v1 signature can satisfy a v1 query even when
+the target SDK would require v2 at install. The adb installer still uses the SDK verifier.
+`Signing` reads installed package metadata and cannot establish whether a file is authentic.
+
+`Recovery` streams the signed part of a guest update through `RecoveryBlock`. Both the first
+certificate and the actual signer must have trusted public keys. The JDK provides the PKCS #7
+parser and signature implementation. `RecoveryTest` checks listener exceptions, cancellation,
+key usage and large packages. The sample's `RecoverySystemTest` exercises the Android entry point.
+
+`HostChannel` opens the backing file shared by a guest file's descriptors. On OpenJDK it disables
+interrupt-driven closure of this internal channel. A cancelled verification must leave other readers
+of the file working, even after unlink. `GuestFilesTest` checks the interrupt flag and later reads.
+
+## ART guest programs
+
+`GuestSystem` gives `GuestProgram` the parent PATH for the initial lookup. A builder inherits the
+guest environment at start until `environment()` takes its snapshot. `which` checks guest files and
+`printenv` prints the child's environment. The small `sh -c` subset accepts a literal command with
+an optional pipe to `cat`. Only the tokenizer is shared with adb. No host shell runs. `JavaCoreTest`
+checks inheritance, guest directories and refused commands. The sample's `OsEnvTest` checks PATH.
+
 ## ART settings
 
 DeviceSettings applies validated launch seeds after slot restoration and before application startup.
@@ -15,6 +41,33 @@ strings with its transient file image. AppRestarts distinguishes a restart from 
 so Main reapplies only live settings to the restored VM. DeviceSettings checks each update
 against the slot row and byte limits before publishing the batch. DeviceSettingsTest checks scale precedence, observers and
 live changes. DataSlotTest covers both restarts, repeated opens, corrupt images and fresh slots.
+
+## ART device and service state
+
+- `GuestFiles.freeBlocks` reports the writable part of a 64 GiB device in whole 4 KiB blocks. The 1 GiB
+  guest quota includes unlinked files still open. `File`, ARM64 statfs/statvfs and `DeviceStorage` use the
+  same figures. A successful `StatFs.restat` replaces the snapshot. A missing path throws and leaves the
+  previous figures intact. `StorageManager` resolves paths before matching /data and emulated storage, and
+  asks `StorageStatsManager` for the calling UID's cache bytes. `GuestFilesTest` exercises a full volume.
+- `Processes` samples the JVM heap once per process memory query. Each occurrence of the current PID
+  gets a separate copy. All other PIDs get zeroes, including processes declared by the same app.
+- `PhoneWindow` keeps an activity's own window manager. `Configs.refresh` compares pixel size, density
+  and rotation to notify display listeners on the selected handler or executor. Removing a listener
+  also invalidates queued deliveries. The device has one permanent display. `ArtProps` takes the current
+  language from the system resources, independent of the language an app chooses for its own UI.
+- `Commands.timezone` also serves `cmd alarm set-timezone` through `AdbShell`, even between activities.
+  Each running process applies the new default before notifying registered receivers of
+  `ACTION_TIMEZONE_CHANGED`. The launch seed sends no broadcast.
+- `Jobs` converts legacy network types to the same `NetworkRequest` that it checks against each radio.
+  `JobsTest` checks the reverse conversion too. The kit's `ProfilingTrigger` holds the event and rate
+  limit. No profiler runs. Autofill classification data can travel in a Parcel but there is no selected
+  service to install it. `MediaSession2` keeps IDs unique until close within one guest, with a fresh
+  binder identity for each token. There are no controller connections or cross-process ID checks.
+  The ART `DeviceStateTest` checks token and classification data round trips.
+- The test app's `DeviceStateTest`, `ServiceAnswersTest`, `SystemServiceManagersTest`,
+  `SystemServicesUpgradeTest` and `ServicesUpgradeTest` exercise these paths. The two system bar cases
+  in `ServicesUpgradeTest` expect a phone with both bars. Run them with `--status-bar on --nav-bar gesture`
+  on ART. `WindowChromeParityTest` checks that instrumentation otherwise starts without bars.
 
 ## Code notes
 - `Storage`: per-PID scratch under `work/tmp` (swept on next launch) and persistent app data under
@@ -148,7 +201,19 @@ live changes. DataSlotTest covers both restarts, repeated opens, corrupt images 
   The Linux image has `tzdata-legacy` for the older names (`US/Pacific`, `Asia/Calcutta`), which Ubuntu keeps apart from its other zones. Go makes its system calls itself:
   on Linux the kernel answers them, so its `time` does not find the file there. On a Mac they come through the shim (`rawsyscalls.c`), where the first on either path
   calls into Java from a stack of 128 KB; no Go library was tried.
-  `TimeZoneFileTest`. Not done: the folders the files are in, `tzlookup.xml`, `/data/misc/zoneinfo` (updates, which newer devices do not have).
+  `ZoneData` reads the version and packs the file for both engines. ART's `GuestFiles` installs both paths on first lookup
+  with the same read-only bytes across guests, outside their data slots. On Windows, `JdkZones` makes both TZif blocks from the JDK's zone rules for 1800–2100.
+  It also checks standard offsets every five days for DST changes with no wall clock change.
+  Two standard changes in that interval can be missed. `JdkZonesTest` checks both blocks and the aliases.
+  `TimeZoneFileTest` checks the index, TZif offsets, aliases and write protection. The default engine does not map the parent
+  folders. Neither engine supplies `tzlookup.xml` or `/data/misc/zoneinfo` updates.
+- In ART the kit's `android.text.format.Time` uses `ZoneRules` for each conversion. An explicit DST flag selects one side of
+  a repeated hour. A skipped time with no flag returns -1. `LegacyTimeTest` checks both transitions, switching zones and
+  unknown ids. The kit's `libcore.icu.TimeZoneNames` caches five locales, sorts rows for binary search and falls back to
+  GMT offsets for missing names. `KitNatives.ZoneLinks` reads aliases from the host's `tzdata.zi` when present.
+  `ZoneStringsTest` compares twelve locales to the kit's ICU API and checks selected CLDR names. The JDK supplies current
+  names only, with different abbreviations from ICU and no historical metazone lookup. For the default engine see
+  `ShadowSimZoneStrings` and `ShadowSimTimeCalculator` in robolectric-overrides.md.
 - `/proc`, the same library (`DevicePaths.processStarts`, "/proc" in `native/devicepaths.c`; issue 1057): the files an app reads about its own process, at
   `/proc/self/...` and `/proc/PID/...`, for the JDK's file calls (RandomAccessFile, FileReader, `File.exists`, `Files`) and native code's.
   A Mac has no /proc, so a startup-metrics library that reads its start from `/proc/self/stat` in Application.onCreate got
@@ -359,6 +424,11 @@ live changes. DataSlotTest covers both restarts, repeated opens, corrupt images 
 - **Sets.** The app has one APK (`Source`). An `AssetManager` that the app makes has its own list (`Assets`), which
   `addAssetPath` fills: plug-ins, skins and Compose previews read other APKs this way. Of two that have a resource the first added
   gives it, of two that have an asset file the last. A string's index names its table too: each table starts at a base of its own.
+- **Archives.** `GuestZip` gives the JDK's `ZipFile` or `JarFile` an installed APK read-only, or a copy from
+  `GuestFiles.archive` with `OPEN_DELETE`. Only an APK kept for `addAssetPath` needs `deleteOnExit`, which keeps
+  each name until the JVM exits even after the file goes. `JarFilesTest` checks the directory, manifest, signers
+  and changed entries. `GuestNet` resolves relative `jar:` URLs inside the archive. A fragment alone keeps the
+  current entry (`JavaResourceTest`).
 - **Scopes.** Resources for another configuration, density or set carry a `Scope`. `Framework.inScope` puts the receiver's in force
   for the time of a call (`Resources.enter`, `leave`), so code further in asks `vm.resources` and gets the right values. A theme and an
   array keep theirs (`Contexts.keep`). A call on a view is in no scope: what takes a resource's ID there uses `Contexts.within` or
@@ -375,6 +445,18 @@ live changes. DataSlotTest covers both restarts, repeated opens, corrupt images 
   The languages are written as sparse types, which list the few entries they have.
 - Checked by `ResourcesUpgradeTest` and `ThemesUpgradeTest`, and by 16 apps' first screens against the build before.
 - Not done: overlays, `ResourcesLoader`, the layout as a value's source (`getSourceResourceId` answers the default for an attribute of the tag).
+
+## Guest paths on ART
+
+`ArtSysfs` uses `GuestFiles.real` and `FileOperations` checks the normalized guest NIO path against
+the app's own data directory. Windows host paths rejected colons in LED names, treated backslashes
+as separators and matched package names regardless of case (`WindowChromeParityTest`, `GuestFilesTest`).
+
+On Windows, `Sqlite` gives the system library extended paths for long private filenames, including
+attachments. With Windows SQLite 3.43.2 a 254-character path opened but the first write in WAL
+mode failed with SQLITE_CANTOPEN. The prefix leaves room for journal names, and the optional
+`win32-longpath` VFS allows longer names still.
+`DatabaseTest` writes both databases under a temporary directory longer than 260 characters.
 
 ## Data slots in the standalone DEX interpreter
 
@@ -496,9 +578,21 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
 
 ## XML on ART
 
-`GuestDocuments` gives an app the JDK's parsers and transformer, less what they would do for this process:
-- **External DTDs and entities** are not fetched, as Android's parsers fetch none, and XInclude and a DOM factory's attributes are
-  refused as Android's factories refuse them.
+`GuestDocuments` routes the app's factories to `art/src/org/apache/harmony/xml`. Both parsers use the JDK's scanner and
+its XML processing limits. The default engine already has libcore and native Expat (robolectric-overrides.md).
+- **External DTDs and entities** are never fetched. DTD loading and external parameter entities stay off. For an app's
+  SAX resolver the scanner can ask for a general entity, with external access still denied. `ExpatReader` gives it only
+  a stream supplied by the app, or empty text even if the app answers with a system ID. Factory settings cannot enable
+  fetching, validation or XInclude.
+- **SAX** starts namespace-aware unless explicitly told otherwise, even though the factory reports false. Each parse gets
+  a fresh scanner. Attributes expire after the callback. `XmlPositions` tracks a bounded window of the scanner's input
+  to report the start of each tag in zero-based Unicode columns, including the two different positions of an empty
+  element. A lexical handler passed as Object needs its Java peer for callbacks. The kit's `android.sax` and Passpoint
+  OMA-DM tree reader use the same parser as `android.util.Xml`.
+- **DOM** leaves general entity references empty. `DocumentImpl` keeps its association on the underlying JDK document so
+  a child, even one found by XPath, leads back to the same guest document. An empty `DOMResult` gets one too.
+  A caller explicitly naming the built-in JDK provider gets its own DOM with the same restrictions on external input.
+  An implicit reader for a transform accepts namespaces and prefixes together. Android's explicit reader rejects that pair.
 - **A stylesheet cannot call Java** (`FEATURE_SECURE_PROCESSING`; JDK 17 allows it by default). The `javax.xml.accessExternal*`
   properties in `art/jvm.options` refuse what a document or stylesheet names.
 - **What has only an address** (an `InputSource`, `StreamSource` or `StreamResult`, also from an app's `URIResolver`) keeps it until it is
@@ -506,8 +600,19 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
   sees it. A reader the app wrote gets the address as it is, whatever its scheme. A filter it
   wrote over one of the JDK's gets an opened stream where the address leads to one. What `TransformerHandler.setResult` opens is not closed.
 - **`SchemaFactory`** finds nothing, as on Android, unless the app brings Xerces. The default engine's works.
-- `android.sax` is the kit's.
 
-Checked by `JavaxXmlTest`, with a stylesheet that calls Java only on the JDK. Not done: `LSParser.parseURI` and
-`LSSerializer.writeToURI` (DOM level 3) still open addresses themselves, inside the Mac sandbox; and Android's own classes and words
-(`org.apache.harmony.xml`, expat's messages and columns), which about 25 of the sample's tests ask for (`scripts/art-suite-known.txt`).
+Checked headless on both engines with `JavaxXmlTest` and `XmlSaxTest`, including malformed inputs, nested parses and
+entity expansion limits. Also checked on JDK 17 and 24 that a resolver's bare file address is ignored and a lower
+`jdk.xml.entityExpansionLimit` still applies. The scanner is Xerces. Unmapped diagnostics keep its wording, byte streams
+without an explicit encoding keep its encoding detection and tag positions, and positions outside element callbacks can
+differ from Expat's. `LSParser.parseURI` and `LSSerializer.writeToURI` (DOM level 3) still open addresses themselves inside
+the Mac sandbox.
+
+### ART descriptors and file attributes
+
+`GuestOs` shares the guest NIO user attributes, with create/replace checks and the private push marker
+kept out of Android's xattr API. `/etc/hosts` is fixed guest data. Device streams retain their path for
+`fstat`. Reflecting a descriptor number on an empty FileDescriptor opens no file. `ArmStreams` accounts
+for buffered reads and pushback in fgetpos and clears them after a successful fsetpos. Checked with
+`FrameworkNativesTest`, `FileDescriptorFieldTest`, `FposTest` and `GuestFilesTest`. VPN builder methods
+validate numeric addresses and prefixes only. They cannot create a tunnel or change routes.

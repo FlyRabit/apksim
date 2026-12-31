@@ -291,6 +291,31 @@ final class Descriptors {
     return to;
   }
 
+  /** A reference without a number, for a Unix domain message in flight. Null if it is closed. */
+  synchronized ArmUnix.Held hold(Vm vm, Fd from) {
+    if (from.closed) return null;
+    Fd kept = copy(from, -1, false);
+    return new ArmUnix.Held() {
+      @Override public int install(boolean cloexec) {
+        synchronized (Descriptors.this) {
+          if (nativeFull()) return -24;
+          Fd fd = copy(kept, numbers.take(), false);
+          fd.cloexec = cloexec;
+          fd.nativeFile = true;
+          nativeFiles++;
+          open.put(fd.number, fd);
+          numbers.cloexec(fd.number, cloexec);
+          return fd.number;
+        }
+      }
+      @Override public void drop() {
+        boolean last;
+        synchronized (Descriptors.this) { last = --kept.uses[0] == 0; }
+        if (last) closeFile(vm, kept);
+      }
+    };
+  }
+
   /** Wrappers share their Java owner. Detach invalidates all of them, leaving the number open. */
   private synchronized void detach(Fd from) {
     if (from.closed) throw new Vm.Thrown(new IllegalStateException("Already closed"));
@@ -630,13 +655,15 @@ final class Descriptors {
       last = --fd.uses[0] == 0;
     }
     GuestFiles.invalidateChannels(fd);
-    if (last) {
-      if (fd.file != null) vm.call(fd.file, "close", "()V");
-      else try { if (fd.host != null) fd.host.close(); else fd.input.close(); }
-      catch (IOException e) { throw new Vm.Thrown(e); }
-    }
+    if (last) closeFile(vm, fd);
     notifyListener(vm, fd, false);
     return true;
+  }
+
+  private static void closeFile(Vm vm, Fd fd) {
+    if (fd.file != null) vm.call(fd.file, "close", "()V");
+    else try { if (fd.host != null) fd.host.close(); else fd.input.close(); }
+    catch (IOException e) { throw new Vm.Thrown(e); }
   }
 
   private static void notifyListener(Vm vm, Fd fd, boolean detached) {
@@ -843,11 +870,19 @@ final class Descriptors {
   }
 
   static final String JAVA = "Ljava/io/FileDescriptor;";
+  /** A number assigned to an empty descriptor is only a guest field. It never grants access to a host or guest file. */
+  static void number(Obj descriptor, int number) {
+    if (descriptor instanceof Handle || !(descriptor.data == null || "".equals(descriptor.data) || descriptor.data instanceof Integer))
+      throw new Vm.Thrown(new IllegalStateException("FileDescriptor is already in use"));
+    descriptor.data = number == -1 ? "" : Integer.valueOf(number);
+  }
+
   /** FileDescriptor.descriptor, a hidden field that native libraries read. */
   static int number(Vm vm, Obj descriptor) {
     if (descriptor instanceof Handle h) return h.owner.closed ? -1 : h.owner.number;
     Object data = descriptor.data;
     if (data == null || data.equals("")) return -1;
+    if (data instanceof Integer number) return number;
     if (data instanceof Fd fd) return fd.closed ? -1 : fd.number;
     if (data instanceof String standard) return java.util.List.of("in", "out", "err").indexOf(standard);
     Descriptors all = of(vm);

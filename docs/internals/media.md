@@ -35,20 +35,49 @@ Use only a trusted binary and media. Set the variable when running scripts/art-a
 with --compose-apks to require three additional AndroidX tests, including a rotated sequence across
 two key frames. The class also has two tests restricted to Robolectric by their own assumptions.
 
+When the native Opus decoder is missing, `PipeOpus` probes the configured FFmpeg with one silent
+narrowband SILK packet. Select libopus explicitly because FFmpeg's built-in decoder can hold back
+24 samples while resampling narrowband audio. Each active decoder keeps a process for prediction across packets, with a limit of eight
+processes. One packet goes into each Ogg page. The decoder reads the corresponding number of
+48 kHz PCM samples with a five-second timeout. The guest receives neither a process nor a pipe.
+`MediaCodecParityTest` checks Ogg and WebM playback, codec delay, seek preroll, transitions between
+SILK and CELT and flushing one of eight live decoders. A flush can release the old pipe and
+then lose its slot to another decoder. In that case the kit cancels callbacks, revokes buffers
+and rejects further buffer operations until a successful flush or reconfiguration. Validation
+errors before closing the old pipe leave the decoder usable. The callback pump and flush share a lock
+while reserving buffers or replacing the session. Guest callbacks run outside the lock, and an old
+callback cannot clear a newer generation's pending work. The regression covers both failure paths,
+including retry followed by asynchronous restart and preserving issued slots on validation failure.
+A second check flushes and restarts inside an input callback. Reset blocks new pumps before disposal,
+and a superseded pump leaves an undelivered format change for its successor. A separate teardown
+lock lets a concurrent release wait for reset without holding the callback lock over disposal.
+
 ART MediaPlayer presents local video to a Surface on a Handler, using the extractor's presentation
 index and batches of at most eight frames scaled to fit within 640 by 640. VideoView uses this player.
 Prepare checks the first frame, including when no Surface is attached. Decoding
 can block the looper. Seeking selects the nearest picture without distinguishing sync modes.
 
-With the decoder configured, MediaCodecList exposes the two synchronous Surface decoders that
+With the decoder configured, MediaCodecList exposes the two Surface decoders that
 MediaCodec can create by name or MIME type (AVC and HEVC). Encoded samples are bounded to
 2 MiB per input buffer and 512 pictures or 32 MiB per group. A key frame or EOS closes a group.
 Dequeue decodes batches in presentation order, pairing sorted timestamps with reordered pixels.
 A rendered buffer posts the caller's nanosecond timestamp to ImageReader or SurfaceTexture. The
 boolean overload uses the sample presentation time converted to nanoseconds.
-Flush drops outstanding buffers and queued pictures. No secure, async, encoder or raw output mode.
+Flush drops outstanding buffers and queued pictures. On both backends a callback decoder waits for
+another start before returning input buffers. A synchronous decoder resumes without another start.
+The FFmpeg video path has no secure mode, encoder or raw output mode.
 Run MediaSamplesTest both with APKSIM_ART_FFMPEG unset and with a trusted FFmpeg path to check
 discovery, errors, playback pixels, seek and completion, extractor-to-codec output and buffer ownership.
+
+For both decoder backends, `MediaCodec.releaseOutputBuffer` sends the frame, time and format rotation
+to `GuestSurface.video`. A view fits the picture to its buffer after a clockwise quarter turn, half turn
+or three-quarter turn. MediaSync uses the output Surface directly. An encoder fits the unturned frame
+to its input size. An ImageReader and a standalone SurfaceTexture get the unturned frame at its decoded
+size. Drawing through lockCanvas used to shrink it to their default size. The reader keeps its defaults
+for the next producer and uses each frame's dimensions for its planes and hardware buffer. The texture
+matrix still has only the vertical flip. `MediaCodecsTest` checks rotations, MediaSync, encoder input
+and YUV luma. `SurfaceProducerTest` checks PRIVATE images and timestamps. `SurfaceMovieTest` exercises
+the same delivery on hosts without a decoder, including a negative rotation and odd chroma stride.
 
 ART audio uses one `AudioMixer` per guest. The guest submits accepted AudioTrack writes, decodes
 SoundPool samples on load (the completion callback is posted), and feeds MediaPlayer from its
@@ -646,6 +675,21 @@ Without `--mic` (issue 1013): `AudioRecordProbeTest` in the test app records the
 and holds the acceptance test above.
 
 ## Camera
+On ART, `LegacyCamera` gives `android.hardware.Camera` the same devices as Camera2. `Camera` owns the
+permission check, availability, source, 30 fps thread, counters and reset. `CameraParameters` copies
+the string map on get and set, checking sizes against the launch options before allocating a buffer.
+`CameraFrames` supplies sensor-oriented NV21 and JPEG (rotation in EXIF). Only the displayed preview
+takes `setDisplayOrientation` and front mirroring. A texture's producer belongs to the camera, a
+holder's Surface stays with the app. Preview posts at most one callback at a time to the opening
+looper (main if absent). Changing callbacks, stopping or releasing invalidates queued frames.
+A still replaces the next preview frame. The shutter callback precedes the JPEG, where the app can
+restart preview. The focus callback reports success unless cancelled. No optical controls, RAW or
+postview data, face detection or legacy recorder handoff. Both engines keep the camera busy when Camera2 takes
+over from a legacy client. The old client gets an error and releasing its handle leaves the new owner
+alone. The default engine uses `ShadowSimLegacyCamera` (control-commands.md, "camera"). `art/test`'s CameraTest checks permissions, availability, a black frame on
+`camera off`, a holder, disconnect and reset. `scripts/art-check.py` runs the legacy-camera fixture
+with two small sizes for buffered, one-shot and ordinary preview, texture delivery and JPEG decode.
+
 `--camera fake` (`Cameras`, issue 219; `fake=IMAGE` for a still image, resolved like any path) declares
 android.hardware.camera, camera.any and camera.front and lists two cameras in CameraManager, as an emulator: "0" back
 (sensor 90) and "1" front (270), LIMITED, in YUV_420_888, JPEG and PRIVATE at 30 fps: 1920x1080, 1440x1080, 1280x720,
@@ -749,3 +793,7 @@ the app opens one, WebRTC only in APKs that have it, network hooks one static re
   for one longer than the track's buffer was after they had been heard (`selftest long-write`, in ci-smoke's timing leg). On the Linux image the tracks run on `video/VirtualOut`, a clock with no sound device (issue 545): the head moves at the track's rate from `play()`, writes take what fits the buffer and a blocking one waits for room, so the tap and a player's pacing see the Mac's timing; running instances only (test runs and `--audio off` keep Robolectric's); `-Dapksim.virtualAudio=true` uses it on a Mac; `scripts/check-virtual-out.sh` (CI). The image's AAC/MP3 decoders are libavcodec's (issue 548), so a player's compressed audio reaches the tap too.
 - `Cameras`, `camera/` (`FakeCamera`, `Scene`, `ShadowSimCameraCaptureSession`, `ShadowSimImageReader`,
   `ShadowSimCameraManager`): the simulated cameras (`--camera fake`, see "Camera").
+
+When a backend is absent, FLAC and VP8 encoder handles can report their names, as can a FLAC decoder.
+They reject configuration and stay out of MediaCodecList. Unavailable VP8 decoders still fail at creation
+so players can fall back. See `MediaCodecParityTest` and `FrameworkNativesTest`.

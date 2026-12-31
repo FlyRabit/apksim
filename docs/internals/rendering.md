@@ -14,20 +14,61 @@ argument `open` in a fresh JVM to check fallback without loading ANGLE. The `ren
 reads a published status string while ANGLE initializes. Waiting for its initialization lock on
 the app thread tripped the five-second watchdog in a packaged GL frame fixture.
 
+Validate a swap under the display lock before waiting for GPU readback. The current binding
+keeps the pixels alive while the lock is released. Destroying the surface during that wait
+lets the admitted swap post once, skips resizing and rebinding it, and rejects the next swap
+with `EGL_BAD_SURFACE`. Reading back before validation lost a frame and made the concurrent
+destroy case in `NativeEglTest` depend on scheduling.
+
 The attached `WinRoot` also implements AttachedSurfaceControl. Rotation hints update before layout
 callbacks read the new dimensions. A non-modal panel watching outside touches gets one event on
 the initial press, even for a hole in its custom region.
 WindowsTest covers attachment, transform listeners, input token lifetime and touch regions.
 SurfaceMovieTest checks child clipping. The software compositor declines arbitrary layer transactions.
 
+`PhoneWindow` measures a floating window's frame and content with MATCH_PARENT. A wrapping
+window still measures them with AT_MOST. An exact height gives the content the space below
+the title, including after a resize. Replacing the background also replaces its padding.
+Before, a 400 by 300 dialog with a plain background kept the theme's 32 px inset and a
+one-line button was only 38 px tall. The window got the tap at its centre but the button
+missed it. `WindowsTest` changes the background and height after show. `WindowsUpgradeTest`
+checks positions, pixels, outside touches and passing touches through a non-touchable window.
+
+`Drawing.beginDraw` clears the current draw request before `computeScroll`. Clearing it
+in `Widget.draw` lost a request made by the callback for the next frame and stopped a
+number wheel after one step of its animation. `MovieFramesTest` checks both a full and
+a partial traversal with and without recording. `ViewsUpgradeTest` checks the wheel,
+Home and End in a list, the live region in an accessibility node and a soft hyphen at a
+line break. `TextLayouts` measures the hyphen `PaintText` draws, including the fallback
+to a hyphen-minus when the font lacks U+2010.
+
 `GuestGraphics` connects View drawing to guest DEX callbacks. `GuestCanvas` supplies a Java2D software
 canvas translated into view coordinates, including during a custom group's `super.dispatchDraw`.
 TextureView uses a premultiplied ARGB buffer and calls the app's surface listener after layout, on resize,
-post and detach. The first draw and screenshots rasterize immediately. An idle headless app retains only
-its requested texture buffers. ObjectAnimator advances float properties from the framework clock.
+post and detach. The first draw and screenshots rasterize immediately. Headless traversal keeps drawing commands
+without allocating a window-sized raster per view. ObjectAnimator advances float properties from the framework clock.
 The software path approximates elevation and normal blur masks with three moving averages on the shape's
 alpha. It has no hardware RenderNode display lists or hardware layer effects. Y rotation uses orthographic
-projection and grouped alpha can differ on overlapping children.
+projection. A view with overlapping content, a layer or an effect fades as one image.
+Otherwise `Drawing.paint` modulates each draw and restores the inherited alpha before the
+next sibling. Read `hasOverlappingRendering` during traversal so playback needs no guest call.
+
+`GuestCanvas` records a custom View or ViewGroup's `onDraw` commands during traversal.
+`Windows.content` uses the command and bitmap limits of `MovieFrames` separately from test movies.
+`PixelCopy` used to invoke `onDraw` again for clean children, exposing changes nobody had
+invalidated. Window rasterization now plays those commands under the current transform.
+A bitmap draw still runs the callback. Detach drops the list. Platform widgets with their
+own drawing, oversized lists, nested child drawing in `onDraw` and drawables asking for
+another frame use live drawing. Mutable bitmap and shader sources can still change.
+`RenderingUpgradeTest` checks sibling invalidation, transform-only updates and both alpha
+paths. `DrawingTest` covers repeated path stamps and an animated vector without a callback.
+
+During dry traversal `GuestCanvas.nested` starts each view with its own viewport and scroll.
+An ancestor clip used to make `getClipBounds` and `quickReject` omit content that could scroll
+into sight without another `onDraw`. Playback applies ancestor clips and transforms.
+`fade` records a relative alpha factor and restore reinstates the previous one, so a
+non-overlapping child fades per draw even through a Picture or RenderNode. `MovieFramesTest`
+checks a scrolled chart, an initially hidden chart, overlapping draws and an opaque sibling.
 
 `GraphicsTest` in `scripts/art-check.py` launches the unmodified shadow and picture fixtures. It checks
 pixels of all twelve cards, movement and reversal at fixed times, matching path and round rectangle
@@ -41,10 +82,34 @@ before it opens. The request takes effect when its editor gains window focus. `O
 parent for views in transition and propagates attachment with the host. A missing numeric animator
 property logs a warning. Changing the name, target class or value type requires a fresh lookup.
 
+### ART bitmap formats and color spaces
+
+On ART, `Bitmaps.Pixels` stores premultiplied channels in the bitmap's color space. A Java2D
+fill or image copy would bypass the destination format. `GuestCanvas` routes those draws
+through coverage and blending for RGB_565, ALPHA_8, RGBA_F16 and wide targets. Quantize
+565 and masks after each blend so the next draw sees the stored value. `Tones` converts
+between RGB primaries without clipping the intermediate sRGB color. `getColor` reads the
+bitmap's space and `getPixel` returns sRGB.
+
+F16 keeps four half words per pixel alongside the eight-bit raster once it needs the extra
+precision. Solid SRC and SRC_OVER draws use the half words directly, as do raw buffer and
+JNI transfers, copies, crops and nearest-neighbor scaling. Bitmap sampling, other blend
+modes and the GPU still use eight-bit channels. `BitmapTest` checks the raw words, negative
+and extended values, sRGB red in Display P3, and ImageDecoder's opacity results.
+`ArmNativeLibsTest` writes through a pixel lock. The bitmap precision, wide-gamut and
+ImageDecoder cases in `RenderingUpgradeTest` exercise the same paths through an APK.
+
 ### Software ES 2 and 3
 
-The ART engine reports ES 3.0 and accepts ES 2 and 3 contexts. Its single EGL config reports
-zero conformant bits and eight stencil bits. Each side of a surface is limited to 4096 pixels.
+The ART engine reports ES 3.0 and accepts ES 2 and 3 contexts. Each side of a surface is limited to 4096 pixels.
+Java EGL10 and EGL14 offer RGBA first and RGBX second. A caller taking one match keeps RGBA.
+Choosers such as libGDX's can scan for exactly 8, 8, 8 and 0 bits. Both configs report 24 depth bits,
+eight stencil bits and zero conformant bits. RGBX reports a 24-bit color buffer, so a request for
+32 bits or for alpha excludes it. Surfaces and contexts retain their config ID across window resizes.
+Both use the same RGBA storage, including alpha for readback and blending. `ArmGl` enumerates
+only the backing RGBA config, even on a count-only query. `GraphicsTest` checks the Java filters
+and IDs, `ArmNativeLibsTest` the native counts and `GlesTest.configsWithAndWithoutAlphaAreOffered`
+the RGBX pbuffer and resized window.
 `SoftwareEgl` keeps per-thread bindings. Java EGL14 and `ArmGl` use the same display and
 exported IDs. Destroying an object drops its native reference, and the last terminate clears
 the remaining exports except the display. EGL10 has its own display but shares the thread's error.
@@ -71,12 +136,16 @@ These contexts are what Linux, Windows, a Mac without ANGLE and `--renderer soft
 Window surfaces can post to a TextureView, standalone SurfaceTexture, ImageReader or ANativeWindow through `GuestSurface`.
 The recordable window config matches even when the app omits the surface type. Java
 `EGLExt.eglPresentationTimeANDROID` sets the window's timestamp in nanoseconds until changed.
-Swaps deliver outside the display lock. `Textures` converts reader planes to RGBA, opaque RGBX
-or RGB565 and snapshots the latest standalone texture frame. `updateTexImage` latches that
+Swaps deliver outside the display lock. `Textures` converts reader planes to RGBA, opaque RGBX,
+RGB565 or NV21 for YUV_420_888 and snapshots the latest standalone texture frame. `updateTexImage` latches that
 frame and timestamp on the attached context, with a vertical flip in the texture matrix.
 Releasing a Surface created from a texture removes its producer from the resize list and frees its
 buffers. Releasing a borrowed `ANativeWindow_toSurface` wrapper leaves the producer alive.
 A resize retires a locked canvas's buffer. Unlock discards that frame and the next lock uses the new size.
+Unlock after the app released the Surface throws IllegalStateException. A local Parcel holds the
+SurfaceTexture in its object table so each read can make an independent producer. A returned Surface
+can be released on write. Reading into an existing Surface unregisters its previous producer.
+This does not transfer a buffer queue to another process. `SurfaceProducerTest` covers these lifetimes.
 An opaque TextureView reads the raw RGB channels even when the producer wrote zero alpha.
 
 `ImageReader` exposes a PRIVATE frame as an RGBA hardware buffer with no CPU planes. Closing the
@@ -95,6 +164,11 @@ are sums of products of literals, uniforms, interpolated colors and texture samp
 expressions at 64 terms including additions. Sampler arrays have up to 16 entries with constant indices.
 `glGetActiveUniform` reports each array once. Its elements have consecutive locations. A draw selects
 the 2D or external binding from each sampler's type and rejects conflicting types on one texture unit.
+For Java and translated ARM64, `glGetActiveAttrib` enumerates the linked vertex inputs in declaration
+order, independently of their bound locations. The software subset accepts vec2, vec3 and vec4 inputs
+of size one. Like `glGetActiveUniform`, it reserves a byte for the terminator when space permits.
+With no current context the ARM call leaves the caller's buffers untouched, even without ANGLE
+(`NativeLoaderTest.missingImportsFailAsTheFunctionDoes`, `ArmNativeLibsTest`, `GraphicsTest`).
 Unsupported expressions fail compilation. `SoftwareTriangles` keeps programs, buffers and textures
 in a share group and vertex array state per context. It clips triangles,
 strips and fans against six planes in homogeneous coordinates, divides by w and tests pixel
@@ -233,6 +307,15 @@ the next frame. Interactive control can still redraw immediately. Only watched E
 wait for the swap interval, outside the EGL lock. `FramePacingTest` and `LooperTest` exercise
 the scheduling grid with a test clock. `-Dapksim.art.benchFrames=true` also samples live throughput.
 `ArmNativeLibsTest` compares timestamps across Java, ARM64 and Choreographer.
+
+On Windows with HotSpot 17–23, an 8 ms queue poll or park can take 15.6 ms. For waits
+under 40 ms, `Pacing` uses steps of 1–9 ms with the finer timer of `Object.wait` (the main
+loop) or `Thread.sleep` (EGL swaps and idle traversal). `Control.WindowsQueue` wakes the
+main loop on both put and offer. It checks for queued work under the monitor before waiting
+so an arrival between poll and wait cannot be lost. Long waits still block on the queue.
+On Windows 10 x64, JDK 22, three alternating headless launches per build of `shadow-fixture`
+gave 64.8 then 120.0 fps and p95 intervals of 15.6 then 9.0 ms (medians, `frames` after
+700 ms then again after 3 s). These are guest UI frames. JDK 25 already kept pace.
 
 ## Code notes
 - The host draws into its own surface. An ordinary hardware window has no valid ViewRootImpl surface on which to
@@ -438,10 +521,19 @@ system's PDFKit. The framework's own Java does the rest: the exceptions, the def
   shapes or ink, and only fields for print.
 
 On ART `PdfRenderer`, `PdfRendererPreV` and their parameters are the kit's (`PdfFile` has what both share) and `PdfPages` calls the
-same `libpdf.dylib`, so both engines draw a page alike. A guest's file is no file of the process, so its bytes go over, and a page is
+same `libpdf.dylib` on macOS, so both engines draw a page alike. A guest's file is no file of the process, so its bytes go over, and a page is
 drawn on the bitmap's own pixels. A document the app forgets to close is freed when it is collected.
 
-Checked: `PdfRendererTest`, on PDFs it writes (needs `-e pdf true` in apksim, `mac-native` in CI), also
+On 64-bit Windows the ART backend is `art/ffm/WindowsPdf.java`, loaded reflectively so a JDK 17 build can
+still run. One daemon in a COM multithreaded apartment owns the WinRT streams, documents and pages,
+including releases from the cleaner. The document registry caps input at 64 MiB per file, 256 MiB and
+256 documents in total. It renders a transparent page through Windows.Data.Pdf, then clips and applies
+the requested affine transform over the bitmap's premultiplied pixels. Raster size is limited to 8192 per
+side, 16,777,216 pixels and 80 MiB encoded. Windows picks annotation visibility and exposes no form type
+or print scaling preference through this API. The standalone adapter matched 12 of 15 page geometries
+on Windows 10 x64. Degenerate crop boxes and odd rotations can differ.
+
+Checked on macOS: `PdfRendererTest`, on PDFs it writes (needs `-e pdf true` in apksim, `mac-native` in CI), also
 in the beam sandbox. 400 documents opened, drawn and closed in one process left its memory level; a 7-page document's page at
 twice its size took 4-10 ms, the first ~70 ms. The behaviour is from AOSP's sources, not compared with an emulator.
 
@@ -761,7 +853,10 @@ On the standalone engine, HardwareRenderer.setDrawingEnabled(false) keeps layout
 while Win.traverse defers drawing and frame commit callbacks. Re-enabling it wakes the
 main thread. UiAutomation.takeScreenshot renders the windows there, handing the guest
 its own frame buffer. It declines the whole capture if a shown window has FLAG_SECURE.
-FrameworkTest checks the callback, pixel contents and secure case.
+FrameworkTest checks the callback, pixel contents and secure case. An app's HardwareRenderer
+(`SurfaceRenderer`) plays its RenderNode into the Surface's hardware canvas buffer on syncAndDraw
+and submits its commit callback after the post. There is no separate presentation thread or vsync
+scheduling. `SurfaceProducerTest` checks a recorded node's pixels through an ImageReader.
 
 ### ART property animation timing
 

@@ -1002,6 +1002,11 @@ jobs:
           # A virtual runner has no GPU or a paravirtual one, on which ART draws in software. On Apple's, Metal must work.
           APKSIM_TEST_ART_METAL=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) == true ? 1 : 0)')
           export APKSIM_TEST_ART_METAL
+          # Exercise the portable decoder as well when this runner has FFmpeg with libopus.
+          if command -v ffmpeg >/dev/null && ffmpeg -hide_banner -decoders 2>/dev/null | grep -w libopus >/dev/null; then
+            APKSIM_TEST_ART_FFMPEG=$(command -v ffmpeg)
+            export APKSIM_TEST_ART_FFMPEG
+          fi
           python3 scripts/art-check.py
       - name: ART runs an ARM64-only APK's libraries on the processor
         if: ${{ !cancelled() }}
@@ -1009,6 +1014,9 @@ jobs:
       - name: ART runs the sample's whole test suite, against the list of what fails there
         if: ${{ !cancelled() }}
         run: python3 scripts/art-suite-check.py
+      - name: ART loads child JNI libraries with offline ARM64 translation
+        if: ${{ !cancelled() }}
+        run: python3 scripts/art-guest-check.py --offline-child-only
       - name: ART WebView file and navigation callbacks
         if: ${{ !cancelled() }}
         run: python3 scripts/art-guest-check.py --webview-callbacks-only
@@ -1026,6 +1034,9 @@ jobs:
       - name: ART's sandbox, what it refuses and what works inside it
         if: ${{ !cancelled() }}
         run: python3 scripts/art-sandbox-check.py
+      - name: apksim serve with ART, as a browser tab uses it
+        if: ${{ !cancelled() }}
+        run: python3 scripts/art-serve-check.py
       - name: ART workers, reporting and observer isolation
         if: ${{ !cancelled() }}
         run: |
@@ -1041,7 +1052,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           python3 scripts/art_plugin_check.py
+          python3 scripts/art-output-check.py
           python3 scripts/art-automation-check.py --compose-apks testapks/composeapp/app/build/outputs/apk
+          python3 scripts/picker-check.py art testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk
+          python3 scripts/engine-answers-check.py testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk
           python3 scripts/art-issues.py --engine apksim
           python3 scripts/art-issues.py --engine art
       - name: Native loader check

@@ -5,11 +5,11 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 
 ## Control commands
 
-ART `audiowatch` switches an authenticated control connection to PCM after `ok audiowatch`.
-`AudioFeed` sends `u PRESENTED_US TRACK RATE CHANNELS BASE64` for each voice as its samples
-play. Each listener has a separate sender and a bounded queue of 128 pieces. A slow connection
-loses its oldest pieces. Closing it, restarting the guest or quitting releases the subscription.
-`stream off` and `stream on` pause and resume delivery. The JVM client uses `audio()`.
+Both engines use `AudioTap` for `audiowatch`. After `ok audiowatch` the connection gets PCM
+as `u PRESENTED_US TRACK RATE CHANNELS BASE64` by default. `audiowatch opus` requests Opus
+where available. Each listener has a sender thread and a queue of 1,000 chunks. When the queue
+is full it drops the incoming chunk. `stream off` stops adding chunks without discarding queued
+audio and `stream on` resumes. Disconnecting releases the subscription. The JVM client uses `audio()`.
 
 `CommandLog`, `drive.py` and `ctl.py` hide the endpoint of `system bound ID ENDPOINT HANDLE` because it
 includes the key that admits a connection to another app's Binder server. `ControlCheck` and
@@ -163,8 +163,9 @@ activity's setResult when it finishes (to the one that asked, also when either w
 headless: `pick`, or with `-Dapksim.picker=screen` a full-screen picker of the matching photos and files, `PickerScreen`:
 a tap picks, Back cancels) and return `content://dev.apksim.files/N/NAME` (`PickedFiles`: name, size, stream); ACTION_OPEN_DOCUMENT_TREE (a folder)
 and ACTION_CREATE_DOCUMENT (saving a file) are chosen on the device's own storage, below; anything else
-leaving the app answers RESULT_CANCELED. With `--camera fake`, ACTION_IMAGE_CAPTURE shows a small "Take photo / Cancel" dialog over the asking activity (so it works in a window, `serve`/`beam` tab, or headless) and still accepts `pick` (the still image at its own size, or the camera's largest size turned to the display), `pick FILE` or `pick cancel`; the JPEG goes to EXTRA_OUTPUT (any `IOException` or `RuntimeException` from the provider answers `RESULT_CANCELED`), or a thumbnail comes back in `data` (`Cameras.standInCapture`). An app that declares `CAMERA` without holding it gets `SecurityException` (`Cameras.checkCapturePermission`). EXIF orientation is dropped for `pick FILE`, and a capture wrapped in `Intent.createChooser` is still cancelled. The pickers resolve to a stand-in for the system's documents app (`InstallState.standInPicker`), as
-libraries ask before they open one (Flutter's file_picker: "Can't find a valid activity to handle the request"; `PickerDiscoveryTest`). A pick from the images or videos resolves with a type or by MediaStore's collection alone (Robolectric's PackageManager does not ask the provider for its type). The stand-in is a system package named Files and comes last (priority -1; a
+leaving the app answers RESULT_CANCELED. With `--camera fake`, ACTION_IMAGE_CAPTURE shows a small "Take photo / Cancel" dialog over the asking activity (so it works in a window, `serve`/`beam` tab, or headless) and still accepts `pick` (the still image at its own size, or the camera's largest size turned to the display), `pick FILE` or `pick cancel`; the JPEG goes to EXTRA_OUTPUT (any `IOException` or `RuntimeException` from the provider answers `RESULT_CANCELED`), or a thumbnail comes back in `data` (`Cameras.standInCapture`). An app that declares `CAMERA` without holding it gets `SecurityException` for a direct capture (`Cameras.checkCapturePermission`). A chooser already started for that capture answers `RESULT_CANCELED` on both engines. EXIF orientation is dropped for `pick FILE`, and a picker or capture wrapped in `Intent.createChooser` is opened without asking which app (`ActivityResults.unwrapped`; ART's `Launches.start`). The pickers resolve to a stand-in for the system's documents app (`InstallState.standInPicker`), as
+libraries ask before they open one (Flutter's file_picker: "Can't find a valid activity to handle the request"; `PickerDiscoveryTest`). A pick from the images or videos resolves with a type or by MediaStore's collection alone (Robolectric's PackageManager does not ask the provider for its type). On both engines `ACTION_PICK_IMAGES` returns at most `EXTRA_PICK_IMAGES_MAX` photos (one by default). The app can keep read permission for each.
+The stand-in is a system package named Files and comes last (priority -1; a
 device's has 100, and offers the others' pickers inside it): the app's own picker for the type opens before it, then another app's under `apksim os`, also
 one its PackageManager does not show (`Host.updateActivityStack`; `crossapp-check.py`), and only then the file panel. The launcher sandbox blocks ~/Documents and ~/Desktop, so pick from
 Downloads. ACTION_SEND (and choosers) go to the Mac share menu and the log, also when started for a result, which is then RESULT_CANCELED as a
@@ -184,6 +185,27 @@ refuses: as a tree /sdcard itself, Download and Android for a targetSdk of 30 or
 answered RESULT_CANCELED, as before. A picker's answer goes to the activity's new instance when it was recreated meanwhile (a rotation; the file kinds too, whose answer was lost),
 and the dialog moves there with its folder and name. One whose activity is gone for good is closed with a line in the log (finished, `restart`; also `process-death`, where a device answers the restored activity: not done).
 Not done: `pick` and the chooser in a test run (a test answers with an ActivityMonitor or Espresso-Intents, as for the other pickers). `DocumentsTest`, `PickerDiscoveryTest`, `apksim://documents` in `ci-smoke.sh`.
+
+On ART, `clipboard`, `memory`, `windows`, `tasks`, `alarms`, `a11y`, `clear-text` and `paste` are answered by `AppCommands` in the same words
+(`scripts/engine-answers-check.py`). Not the same: `paste` types the app's own clipboard, as the sandbox keeps the Mac's from it (a recording has only its length); `a11y` does not report
+text that is cut off and has no `show`; `clear-text` takes no id. ART has no `autofill`, `debug`, `screenreader`, `zoom`, `wshot`, `record`, `video`, `audio`,
+`shaders`, `compat`, `deps`, `selftest` or `webrtclog` yet.
+Over adb, ART's `pick` takes `/sdcard` paths only: any other would lend the app a file of the Mac.
+For a copied `content:` URI, `Providers.text` asks for `text/*` and reads the stream of the returned
+`AssetFileDescriptor`. The file descriptor alone loses the starting offset and length. `SystemServicesUpgradeTest`
+checks an excerpt with text on both sides that must stay out of the paste.
+
+On ART (`Pickers`, `SystemApps`) the same requests are answered by classes of the kit, compiled to DEX: `documentsui.Request` (which kind, what the answer is),
+`FolderDialog` and `FilesDialog` (ports of `DocumentChooser` and `PickerScreen`) and `externalstorage.ExternalStorageProvider`, a real `DocumentsProvider`
+over the guest's /sdcard. The engine keeps which activity asked and hears the answer, `Files` and the storage provider in the package manager, and the
+grants: `takePersistableUriPermission` works for what a chooser granted and throws for the rest. Its sandbox denies the Mac's files, picked by a person or not,
+so a file has to be copied to `pick/` in the launch's own temporary folder (removed at exit; the refusal names it, and the request stays open), and the
+Mac's panel opens only with `--no-sandbox`. A file of the Mac is lent as it is (`GuestFiles.lend`), read-only, in the process that opened the picker. Even when the answer includes a writable device file,
+`Providers.grant` lets the app keep only read access to the Mac's file (`FrameworkCompatibilityTest.mixedPick`). On recreation the picker moves to the new activity, still ahead of
+any permission question. A posted share cancellation or plugin result follows the activity too, even when another thread posts it after replacement.
+The main thread finds it by the same `Screen.resultKey` (`Framework.postAnswer`,
+`FrameworkTest.pickerRecreation` and `shareRecreation`). After `process-death` the chooser comes back over the restored activity. Not done: the share menu, grants kept between launches, a file panel outside the sandbox that hands over the chosen file.
+`scripts/picker-check.py ENGINE APP.apk` answers every kind on either engine (ci.yml runs it on ART).
 
 Permission requests (`Permissions`; `permission`, `--permissions`, the window's sheet) are noticed where they leave the app:
 `Activity.requestPermissions` and a framework `android.app.Fragment`'s (flutter_webrtc and older SDKs ask from one with no
@@ -322,6 +344,13 @@ returns.
 
 `camera [pattern|image PATH|off]` (`Cameras`, see "Camera": what the simulated cameras see; alone, their state: source,
 open and streaming devices, frames, images, drops, outputs, then `manager: idLists N availabilityCallbacks N (registered N) announced N opens N open [...]`: what the app asked CameraManager, also logged as `[apksim] camera: ...` lines on stderr outside test runs).
+The source and counts include the default engine's `android.hardware.Camera` clients. `ShadowSimLegacyCamera`
+uses `FakeCamera`'s sensor thread and scene for surface previews, NV21 buffers and JPEG photos, posting at most
+one pending preview callback on the looper of `open` (the main looper if the caller has none). Capturing stops
+preview until the app restarts it. `ShadowSimCameraManager` tracks both APIs by id. A second legacy open fails,
+and Camera2 can take over with a legacy error callback and no intervening availability announcement.
+`CameraTest` checks buffers, capture, permissions and takeover. `CameraLeftOpenTest` leaves a preview running
+and checks that the next test can open the same camera.
 
 `mic [synthetic|file PATH|off]` (`Microphone`, media.md "Microphone": what the simulated microphone hears; alone, its
 state). An error without `--mic`. In test runs too, until the next test's setup.
@@ -588,6 +617,9 @@ keys, which some libraries name in `Cipher.getInstance`), passes each to the fir
 (but see `KeyStoreCiphers` for one asked about itself before it has a key) tries the others anyway, and once went round through this one to a StackOverflowError with a key they all refuse. Without it Flutter's secure storage plugin threw
 NoSuchProviderException at its first read, and an app waiting for it showed a spinner for good
 (`KeyStoreTest.keystoreKeysWorkWithTheWorkaroundProvidersCiphers`, `aKeyNoCipherTakesIsRefusedAndAKeyOneTakesWorks`).
+On Windows, ART's `GuestSecurity` leaves SunMSCAPI ciphers out of this provider. Its exact `RSA/ECB/PKCS1Padding`
+registration would win over SunJCE's `RSA` and refuse the store's Java private key when unwrapping. The first test
+above checks both PKCS#1 and OAEP with the named provider.
 `record` without a Mac window (headless, Linux) writes Motion-JPEG `.avi` (`MjpegRecorder`, 30 fps, Android's JPEG
 encoder); with a window `.mov` H.264, or `.avi` if the file name says so. Configuration changes recreate activities as on a device (state not in
 `rememberSaveable`/`onSaveInstanceState` resets). A command that throws answers `error: ...` instead of ending the app.
@@ -667,6 +699,15 @@ UiAutomation can scroll them into view, webview.md) (`scripts/check-clipped-boun
 `apksim://inspect?scrollClip=1`, `apksim://login?clipped=1`, and `apksim://login?belowFold=1` in `ui-inspect-check.py`,
 `adb-check.py`, and
 `UiAutomatorTest`).
+
+On ART, `AccessNodes.screenBounds` collapses inverted bounds for inspection and `UiAutomation.snapshot`.
+An exact edge contact keeps its empty rectangle. The snapshot marks empty and off-display nodes invisible
+unless WebView set `AccessibilityNodeInfo.offscreen`. Direct searches by text or exact view ID still walk
+these nodes (`UiAutomatorTest.clippedScrolledOutViewsAreInvisibleAndNeverInverted`, `WindowsTest`).
+`nodes`, `ui find`, `tap-text` and `uiautomator dump` also check a virtual node against its host's
+clipping ancestors. `AccessNodes.hostClip` maps explicit clips into window coordinates before intersecting
+them and allows overflow through a non-clipping parent (`apksim://inspect?scrollClip=1`, `LooperTest`).
+
 `ui find SELECTOR [limit=N]` (`Selector`, issue 836): the accessibility nodes of the windows `nodes` reads that meet every
 `KEY=VALUE` word, as `{"count":N,"nodes":[...]}`, the first N (20) in `nodes` order, each with its `ui tree` id (as
 `nodes tree ids`), `bounds`, `text`/`desc`/`hint`/`resId`/`testTag` when set, `role`, `actions`, `clickable`, `enabled`,
@@ -783,6 +824,11 @@ forget it; a damaged file counts as none. `scripts/check-launch-locale.sh` check
   input and discards pending script keys, taps and drags. A finger already down gets CANCEL.
   The queue includes adb input and deferred shell commands. A running adb script can still
   submit later commands. The gate cannot undo work already dispatched to app code or to another process.
+- ART shares `WriteLease`. Its control socket answers status and automation requests before logging
+  or recording. The guest thread rejects stale writes, applies human handoffs and cancels active
+  gestures before acknowledging them. ART executes typing and swipes synchronously. A handoff
+  waits for that command to return. `art-check.py` exercises two authenticated clients and disconnect
+  with a finger down. The stream leg of `art-serve-check.py` checks release across tab rejoins.
 - `events on|off`, `events [SEQUENCE]` (alias `what-happened`) (`AgentEvents`, docs/mcp.md).
   Host samples its existing roots for a focused application window over the activity, the top activity and
   ShadowToast's count. Weak references keep no previous screen alive. DeviceControls, Permissions, SoftKeyboard

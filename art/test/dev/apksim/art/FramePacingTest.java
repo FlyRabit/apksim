@@ -2,6 +2,9 @@ package dev.apksim.art;
 
 import dev.apksim.art.Vm.Obj;
 import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 /** One frame per refresh of the display however often the app asks, and none for a value set to what it already is. */
 public final class FramePacingTest {
@@ -197,9 +200,73 @@ public final class FramePacingTest {
     once(app, frame, "setClipToPadding", "(Z)V", 0, 1);
   }
 
+  /** A post at the end of layout requests a second traversal, even on the clock that skips idle time. */
+  private static void postedLayouts(Path file) throws Exception {
+    Apk apk = Apk.read(file);
+    Vm vm = new Vm(apk.files(), apk.manifest().packageName());
+    vm.framework.manifest = apk.manifest();
+    vm.resources.configure(file, "en-US");
+    vm.instrumentation = new InstrumentationApi(vm, file, "en-US", apk.manifest(), java.util.Map.of());
+    vm.framework.skipsIdle = true;
+    vm.framework.launch("Landroid/app/Activity;");
+    Obj activity = vm.framework.stack.element().activity;
+    Obj peer = vm.allocate("Landroid/view/View;");
+    int[] layouts = {0};
+    Widget view = new Widget(vm, peer) {
+      @Override void onLayout(boolean changed, int l, int t, int r, int b) {
+        if (++layouts[0] < 4) vm.framework.loopers.postMain(this::requestLayout);
+      }
+    };
+    peer.data = view;
+    view.init(activity);
+    vm.call(activity, "setContentView", "(Landroid/view/View;)V", peer);
+    vm.call(vm.construct("Landroid/app/Instrumentation;"), "waitForIdleSync", "()V");
+    check(layouts[0] == 4, "idle ended after " + layouts[0] + " layouts");
+  }
+
+  /** Check the notification itself without racing a frame's millisecond deadline. */
+  private static void windowsWake(Control control, boolean put) throws Exception {
+    var ready = new CountDownLatch(1);
+    var waiter = new FutureTask<Void>(() -> {
+      synchronized (control.requests) {
+        ready.countDown();
+        while (control.requests.isEmpty()) control.requests.wait();
+      }
+      return null;
+    });
+    Thread thread = new Thread(waiter, "apksim-frame-wake-test");
+    thread.setDaemon(true);
+    thread.start();
+    check(ready.await(5, TimeUnit.SECONDS), "frame waiter did not start");
+    // Acquiring the monitor after the latch guarantees the waiter has released it in wait().
+    synchronized (control.requests) { }
+    var input = new Control.Request("ping");
+    if (put) control.requests.put(input);
+    else check(control.requests.offer(input), "offer failed");
+    waiter.get(5, TimeUnit.SECONDS);
+    check(control.poll(0) == input, "missing input after wake");
+    input.answer().complete("pong");
+  }
+
   public static void main(String[] args) throws Exception {
     pace();
+    try (Control control = new Control(-1, null)) {
+      if (Pacing.COARSE_TIMER) {
+        windowsWake(control, true);
+        windowsWake(control, false);
+      }
+      long frame = 8_333_333L, start = System.nanoTime();
+      check(control.poll(frame) == null && System.nanoTime() - start >= frame, "early frame");
+      var input = new Control.Request("ping");
+      control.requests.add(input);
+      check(control.poll(frame) == input, "input lost during a frame wait");
+      input.answer().complete("pong");
+      Thread.currentThread().interrupt();
+      Pacing.park(frame);
+      check(Thread.interrupted(), "frame wait swallowed an interrupt");
+    }
     Path file = Path.of("testapks/graphics-fixture/graphics-fixture.apk");
+    postedLayouts(file);
     var apk = Apk.read(file);
     Vm vm = new Vm(apk.files(), apk.manifest().packageName());
     vm.resources.configure(file, "en-US");
@@ -217,6 +284,10 @@ public final class FramePacingTest {
     live.resources.configure(file, "en-US");
     live.framework.manifest = apk.manifest();
     live.framework.launch("Landroid/app/Activity;");
+    try (Control control = new Control(-1, null)) { benchmark(live, control); }
+  }
+
+  private static void benchmark(Vm live, Control control) throws InterruptedException {
     int startFrames = live.framework.frames();
     long t0 = System.nanoTime(), tEnd = t0 + 500_000_000L;
     int wakes = 0;
@@ -225,7 +296,7 @@ public final class FramePacingTest {
       live.framework.turn();
       live.framework.invalidate(); // simulates a view requesting the next frame during draw
       long waitNs = live.framework.nextDelayNanos();
-      if (waitNs > 0) java.util.concurrent.locks.LockSupport.parkNanos(waitNs);
+      if (waitNs > 0) control.poll(waitNs);
       wakes++;
     }
     int liveFrames = live.framework.frames() - startFrames;

@@ -493,7 +493,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - `ShadowSimWindowlessWindowManager`: a view in a `SurfaceControlViewHost` is added as a window with no input channel, as
   Robolectric's session has none to give; adding it used to end the app ("Adding window failed"). The view is attached
   and laid out, but gets no touches, and nothing composites its surface package into another surface.
-  Checked by `SurfaceControlViewHostTest`.
+  On ART, `SurfaceHosts` attaches a `Win` on the creating looper. It stays out of the window stack, so it cannot
+  take focus or appear in screenshots. Since no display traversal reaches this root, an invalidation reaching it
+  or a canceled pre-draw queues a traversal one frame later on that looper. `WindowsTest` checks coalescing,
+  invalidation during drawing and release before the retry. Relayout updates its root and release detaches it. A local surface package
+  holds its own reference to the host. Releasing the package leaves the host alive.
+  Checked by `SurfaceControlViewHostTest` and ART's `WindowsTest`.
 - `ShadowFastRipple`: forces the SOLID ripple with software animation. The patterned ripple's per-pixel shader
   cost ~15 ms a frame, and its render-thread animation never finished, because there is no native looper.
 - `ShadowUiThreadVectorAnimations` (running instances only): an AnimatedVectorDrawable (a framework indeterminate
@@ -637,7 +642,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - WindowMetrics' insets (`currentWindowMetrics.windowInsets`, `maximumWindowMetrics`) have the same bars and the skin's cutout
   as the window's root insets, hidden bars too (`ShadowSimWindowMetricsController`, `SystemBars.into`): Robolectric's window
   manager leaves them empty from API 33 on. Made only when an app asks for the insets; other displays have none. A test
-  run has no bars, so none there either (`DisplayDetailsTest`).
+  run starts with no bars. On ART, `Configs` takes visibility from the activity's own window while
+  preserving the sizes for `getInsetsIgnoringVisibility`. An application manager has no window from which
+  to take visibility. `DisplayDetailsTest` sets the bars on both engines and `WindowsTest` checks both managers.
 - The default display's DisplayInfo (`org.robolectric.shadows.ShadowSimDisplayManagerGlobal`, in Robolectric's package
   because `addDisplay` and `changeDisplay` are package-private): mode id 1 (0 means "no preference" in
   `preferredDisplayModeId`), HDR capabilities with no HDR type, type INTERNAL, FLAG_SECURE, FLAG_SUPPORTS_PROTECTED_BUFFERS and

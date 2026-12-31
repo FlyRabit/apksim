@@ -40,7 +40,7 @@ public final class GuestFilesTest {
         "(Ljava/io/File;Ljava/nio/charset/Charset;ILjava/lang/Object;)Ljava/lang/String;", f, null, 1, null));
   }
 
-  /** A compressed library larger than what is kept in memory, read from the installed app's folder. */
+  /** Both compression methods, including reads across the last page of a large APK entry. */
   private static void library() throws Exception {
     Path from = Path.of("testapks/arm64-fixture/arm64-fixture.apk"), apk = java.nio.file.Files.createTempFile("library", ".apk");
     try {
@@ -54,17 +54,48 @@ public final class GuestFilesTest {
         }
         out.putNextEntry(new java.util.zip.ZipEntry("lib/arm64-v8a/libbig.so"));
         out.write(big);
+        var stored = new java.util.zip.ZipEntry("lib/arm64-v8a/libstored.so");
+        var crc = new java.util.zip.CRC32();
+        crc.update(big);
+        stored.setMethod(java.util.zip.ZipEntry.STORED);
+        stored.setSize(big.length);
+        stored.setCrc(crc.getValue());
+        out.putNextEntry(stored);
+        out.write(big);
+        for (String other : List.of("lib/arm64-v8a/sub/libnested.so", "lib/x86_64/libother.so", "lib/arm64-v8a/data.txt")) {
+          out.putNextEntry(new java.util.zip.ZipEntry(other));
+          out.write(42);
+        }
       }
       Vm vm = new Vm(List.of(), "guest");
       vm.resources.configure(apk, "en-US");
       NativeWay.enable(vm, from);
-      String source = vm.framework.context.sourceDir(), path = source.substring(0, source.lastIndexOf('/')) + "/lib/arm64/libbig.so";
-      Object file = create(vm, FILE, "(Ljava/lang/String;)V", path);
-      expect((long) big.length, vm.call(file, "length", "()J"));
-      Object input = create(vm, RAF, "(Ljava/io/File;Ljava/lang/String;)V", file, "r");
-      vm.call(input, "seek", "(J)V", 1L << 20);
-      expect(7, vm.call(input, "read", "()I"));
-      vm.call(input, "close", "()V");
+      String source = vm.framework.context.sourceDir(), dir = source.substring(0, source.lastIndexOf('/')) + "/lib/arm64";
+      long free = vm.storage.freeBlocks();
+      expect(List.of("libbig.so", "libstored.so"), List.of(vm.storage.children(dir)));
+      for (String name : vm.storage.children(dir)) {
+        String path = dir + "/" + name;
+        Object file = create(vm, FILE, "(Ljava/lang/String;)V", path);
+        expect((long) big.length, vm.call(file, "length", "()J"));
+        expect(0, vm.call(file, "canWrite", "()Z"));
+        fails(FileNotFoundException.class, () -> create(vm, OUT, "(Ljava/io/File;)V", file));
+        Object input = create(vm, RAF, "(Ljava/io/File;Ljava/lang/String;)V", file, "r");
+        vm.call(input, "seek", "(J)V", 1L << 20);
+        byte[] tail = new byte[10];
+        // First read materializes the mapping, including a temporary file for a large compressed library.
+        Thread.currentThread().interrupt();
+        try {
+          expect(5, vm.call(input, "read", "([BII)I", tail, 2, 8));
+          expect(true, Thread.currentThread().isInterrupted());
+        } finally {
+          Thread.interrupted();
+        }
+        expect(7, (int) tail[2]);
+        expect(-1, vm.call(input, "read", "()I"));
+        vm.call(input, "close", "()V");
+        expect(true, java.util.Arrays.equals(big, vm.storage.read(path)));
+      }
+      expect(free, vm.storage.freeBlocks());
     } finally { java.nio.file.Files.delete(apk); }
   }
 
@@ -116,16 +147,107 @@ public final class GuestFilesTest {
     expect(0, other.call(other.storage.file("/sdcard/one"), "exists", "()Z"));
   }
 
+  private static void temporaryDirectory() {
+    Vm vm = new Vm(List.of(), "guest");
+    String system = "Ljava/lang/System;", os = "Landroid/system/Os;", getenv = "(Ljava/lang/String;)Ljava/lang/String;";
+    String cache = "/data/user/0/guest/cache";
+    expect(cache, vm.callStatic(system, "getenv", getenv, "TMPDIR"));
+    expect(1, vm.call(vm.storage.file(cache), "isDirectory", "()Z"));
+    expect(cache, vm.callStatic(system, "getProperty", getenv, "java.io.tmpdir"));
+    expect(1, vm.call(vm.storage.file(cache + "/temporary"), "mkdir", "()Z"));
+    expect(0, vm.call(vm.storage.file("/tmp"), "mkdir", "()Z"));
+
+    vm.callStatic(os, "setenv", "(Ljava/lang/String;Ljava/lang/String;Z)V", "TMPDIR", "/sdcard", 1);
+    expect("/sdcard", vm.callStatic(system, "getenv", getenv, "TMPDIR"));
+    expect(cache, vm.callStatic(system, "getProperty", getenv, "java.io.tmpdir"));
+    vm.callStatic(os, "unsetenv", "(Ljava/lang/String;)V", "TMPDIR");
+    expect(null, vm.callStatic(system, "getenv", getenv, "TMPDIR"));
+    Vm other = new Vm(List.of(), "second");
+    expect("/data/user/0/second/cache", other.callStatic(os, "getenv", getenv, "TMPDIR"));
+    expect(0, other.call(other.storage.file(cache), "exists", "()Z"));
+  }
+
+  private static void deepDirectories() throws IOException {
+    GuestFiles files = new Vm(List.of(), "guest").storage;
+    String dir = files.tempDir(), name = "x".repeat(200);
+    for (int i = 0; i < 22; i++) {
+      dir += "/" + name;
+      expect(true, files.mkdirAt(dir));
+    }
+    expect(36, files.resolvePath(dir, true).errno()); // too long for a single syscall
+    expect(36, files.resolveAt(dir + "/" + "y".repeat(256), true).errno());
+    var bytes = new java.io.ByteArrayOutputStream();
+    files.save(new java.io.DataOutputStream(bytes));
+    GuestFiles restored = new Vm(List.of(), "guest").storage;
+    restored.restore(new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray())));
+    expect(0, restored.walkChildren(dir).length);
+    expect(true, restored.removeAt(dir));
+    expect(2, restored.resolveAt(dir, false).errno());
+  }
+
+  private static int enqueue(Vm vm, String path) {
+    String op = "Landroid/os/storage/operations/";
+    var source = Beans.make(vm, op + "sources/AppDataFileSource;", "file", vm.storage.file(path));
+    var request = Beans.make(vm, op + "FileOperationRequest;", "source", source, "target", vm.allocate(op + "targets/PccTarget;"));
+    var result = (Vm.Obj) vm.call(vm.allocate(FileOperations.MANAGER), "enqueueOperation",
+        "(" + op + "FileOperationRequest;)" + op + "FileOperationEnqueueResult;", request);
+    return (int) Beans.value(result, "errorCode", "I");
+  }
+
+  private static void fileOperations() {
+    Vm vm = new Vm(List.of(), "guest");
+    expect(3, enqueue(vm, "/data/user/0/GUEST/files/a"));
+    expect(3, enqueue(vm, "/data/user/0/guest/../other/a"));
+    expect(3, enqueue(vm, "/data/user/0/guest\\files/a"));
+    expect(-1, enqueue(vm, "/data/user/0/guest/files/a:b"));
+  }
+
+  /** An interrupt belongs to one caller. The spilled file must outlive it, even after unlink. */
+  private static void interruptedSpill() throws IOException {
+    Vm vm = new Vm(List.of(), "guest");
+    String path = vm.storage.tempDir() + "/large";
+    int at = 1 << 20;
+    try (var threads = vm.threads;
+         var first = vm.storage.cursor(path, true, false, true);
+         var second = vm.storage.cursor(path, false, false, false)) {
+      first.write(at, new byte[]{42}, 0, 1);
+      expect(1, vm.call(vm.storage.file(path), "delete", "()Z"));
+      byte[] value = new byte[1];
+      Thread.currentThread().interrupt();
+      try {
+        expect(1, first.read(at, value, 0, 1));
+        expect(42, (int) value[0]);
+        first.write(at, new byte[]{73}, 0, 1);
+        expect(true, Thread.currentThread().isInterrupted());
+      } finally {
+        Thread.interrupted();
+      }
+      expect(1, second.read(at, value, 0, 1));
+      expect(73, (int) value[0]);
+    }
+  }
+
   private static void quota() {
     Vm vm = new Vm(List.of(), "guest");
     String desc = "(Ljava/lang/String;Ljava/lang/String;)V";
     Object a = create(vm, RAF, desc, "/sdcard/a", "rw");
     Object b = create(vm, RAF, desc, "/sdcard/b", "rw");
+    Object stats = vm.construct(DeviceStorage.STATS, "(Ljava/lang/String;)V", "/sdcard");
+    Object dir = vm.storage.file("/sdcard");
+    long initial = (long) vm.call(dir, "getUsableSpace", "()J");
+    expect((long) GuestFiles.LIMIT, initial);
+    expect(vm.call(dir, "getTotalSpace", "()J"), vm.call(stats, "getTotalBytes", "()J"));
     vm.call(a, "setLength", "(J)V", (long) GuestFiles.LIMIT);
+    expect(0L, vm.call(dir, "getUsableSpace", "()J"));
+    fails(IllegalArgumentException.class, () -> vm.call(stats, "restat", "(Ljava/lang/String;)V", "/sdcard/missing"));
+    expect(initial, vm.call(stats, "getAvailableBytes", "()J"));
+    vm.call(stats, "restat", "(Ljava/lang/String;)V", "/sdcard/a");
+    expect(0L, vm.call(stats, "getFreeBlocksLong", "()J"));
     expect(1, vm.call(vm.storage.file("/sdcard/a"), "delete", "()Z"));
     fails(IOException.class, () -> vm.call(b, "write", "(I)V", 42));
     expect(0L, vm.call(b, "length", "()J"));
     vm.call(a, "close", "()V");
+    expect(initial, vm.call(dir, "getUsableSpace", "()J"));
     vm.call(b, "seek", "(J)V", 1L);
     vm.call(b, "write", "(I)V", 42);
     vm.call(b, "seek", "(J)V", 0L);
@@ -146,12 +268,26 @@ public final class GuestFilesTest {
     Object fd = vm.call(open, "getFileDescriptor", "()" + owner);
     var field = dev.apksim.dex.DexFile.fieldRef(owner, "I", "descriptor");
     expect(vm.call(open, "getFd", "()I"), vm.get(field, fd));
-    expect(-1, vm.get(field, create(vm, owner, "()V")));
+    Vm.Obj detached = create(vm, owner, "()V");
+    expect(-1, vm.get(field, detached));
+    vm.put(field, detached, vm.get(field, fd));
+    expect(1, vm.call(detached, "valid", "()Z"));
+    expect(vm.get(field, fd), vm.get(field, detached));
+    // A number written to a fresh descriptor has no backing file. It cannot rebind another open handle.
+    expect(null, GuestOs.openOf(detached));
+    fails(IllegalStateException.class, () -> vm.put(field, fd, -1));
+    vm.put(field, detached, -1);
+    expect(0, vm.call(detached, "valid", "()Z"));
+    vm.call(open, "close", "()V");
   }
 
   public static void main(String[] args) throws Exception {
     isolation();
+    temporaryDirectory();
+    deepDirectories();
+    fileOperations();
     quota();
+    interruptedSpill();
     if (args.length == 1) kotlin(Path.of(args[0]));
     silence();
     library();

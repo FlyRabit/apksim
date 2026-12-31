@@ -16,8 +16,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
- * PackageManager on a device with one installed package: the app. Everything it says comes from the app's manifest
- * and resource table. Another package's name is not found, as on a phone that does not have it.
+ * PackageManager uses the app's manifest and resource table. Under apksim os, PeerApps also
+ * supplies basic package and application information for visible peers.
  */
 final class Packages {
   static final String PM = "Landroid/content/pm/PackageManager;";
@@ -27,16 +27,19 @@ final class Packages {
   private static final int UID = 10000;
   private static final String WEBVIEW = "com.android.webview";
   private static final int WEBVIEW_UID = 10001;
-  private static final java.util.UUID INTERNAL = java.util.UUID.fromString("41217664-9172-527a-b3d5-edabb50a7d69"); // StorageManager.UUID_DEFAULT
+  static final java.util.UUID INTERNAL = java.util.UUID.fromString("41217664-9172-527a-b3d5-edabb50a7d69"); // StorageManager.UUID_DEFAULT
 
+  /** The browser feature and proxy support need the native adapter. WebText still has a provider identity. */
   static boolean hasWebView(Vm vm) { return vm.nativeWebView || dev.apksim.webview.Mac.installed(); }
 
-  /** Identify our installed adapter without claiming a Chromium version or browser features. */
+  /** AndroidX uses the version code to decide whether to bind the JavaScript sandbox. */
   static Obj webView(Vm vm, boolean appOnly) {
     Obj app = Beans.make(vm, P + "ApplicationInfo;", "packageName", WEBVIEW, "enabled", 1,
-        "uid", WEBVIEW_UID, "name", "apksim WebView", "flags", 1, "storageUuid", INTERNAL);
-    return appOnly ? app : Beans.make(vm, P + "PackageInfo;", "packageName", WEBVIEW,
-        "versionName", "1.0-apksim", "versionCode", 1, "longVersionCode", 1L, "applicationInfo", app);
+        "uid", WEBVIEW_UID, "name", hasWebView(vm) ? "apksim WebView" : "apksim WebText", "flags", 1, "storageUuid", INTERNAL);
+    if (appOnly) return app;
+    int code = JsSandbox.engine() == null ? 1 : 672310233; // same compatibility level as InstallState.standInWebView
+    return Beans.make(vm, P + "PackageInfo;", "packageName", WEBVIEW,
+        "versionName", "1.0-apksim", "versionCode", code, "longVersionCode", (long) code, "applicationInfo", app);
   }
 
   /** What this device has: a touch screen on a phone, a remote on a TV, and WebView's absence is not hidden. */
@@ -139,21 +142,26 @@ final class Packages {
     if (manifest == null) return List.of();
     if (intent.component == null && intent.selector != null) intent = Intents.of(intent.selector);
     Packages packages = of(vm);
+    return resolve(vm, manifest, intent, kind, flags, packages);
+  }
+
+  /** A peer has its own enabled state. Only its manifest defaults are known until it receives the intent. */
+  static List<Found> resolve(Vm vm, ArtManifest manifest, Intents intent, Kind kind, int flags, Packages packages) {
     List<Found> found = new ArrayList<>();
     if (intent.component != null) {
-      Info info = intent.component.pkg().equals(pkg(vm)) ? manifest.component(kind, intent.component.name()) : null;
+      Info info = intent.component.pkg().equals(manifest.packageName()) ? manifest.component(kind, intent.component.name()) : null;
       // ActivityScenario's helpers and other explicitly named test activities live in the instrumentation APK.
-      if (info == null && kind == Kind.ACTIVITY && vm.instrumentation != null &&
+      if (packages != null && info == null && kind == Kind.ACTIVITY && vm.instrumentation != null &&
           intent.component.pkg().equals(vm.instrumentation.manifest.packageName()))
         info = vm.instrumentation.manifest.component(kind, intent.component.name());
-      if (info != null && (packages.enabled(info) || (flags & DISABLED) != 0)) found.add(new Found(info, null, 0));
+      if (info != null && ((packages == null ? info.enabled() : packages.enabled(info)) || (flags & DISABLED) != 0)) found.add(new Found(info, null, 0));
       return found;
     }
-    if (intent.packageName != null && !intent.packageName.equals(pkg(vm))) return found;
+    if (intent.packageName != null && !intent.packageName.equals(manifest.packageName())) return found;
     String type = intent.resolveType(vm);
     ArtFilter.Address address = address(intent.data);
     for (Info info : manifest.components(kind)) {
-      if (!packages.enabled(info) && (flags & DISABLED) == 0) continue;
+      if (!(packages == null ? info.enabled() : packages.enabled(info)) && (flags & DISABLED) == 0) continue;
       Found best = null;
       for (ArtFilter filter : info.filters()) {
         if ((flags & DEFAULT_ONLY) != 0 && !filter.categories.contains("android.intent.category.DEFAULT")) continue;
@@ -309,8 +317,8 @@ final class Packages {
           "applicationInfo", Beans.make(vm, P + "ApplicationInfo;", "packageName", "com.google.android.wearable.app", "enabled", 1));
       out.add(Beans.make(vm, P + "ResolveInfo;", "serviceInfo", svc, "priority", 0, "isDefault", 1));
     }
-    if (kind == Kind.ACTIVITY && Camera.capture(vm, Intents.of(intent)))
-      out.add(Beans.make(vm, P + "ResolveInfo;", "activityInfo", Camera.activityInfo(vm), "priority", -1, "isDefault", 1));
+    Component system = kind == Kind.ACTIVITY ? SystemApps.activity(vm, Intents.of(intent)) : null;
+    if (system != null) out.add(Beans.make(vm, P + "ResolveInfo;", "activityInfo", SystemApps.activityInfo(vm, system), "priority", -1, "isDefault", 1));
     return out;
   }
 
@@ -330,6 +338,43 @@ final class Packages {
   private synchronized List<byte[]> certificates() {
     if (certificates == null) certificates = vm.resources.apk() == null ? List.of() : Signing.certificates(vm.resources.apk());
     return certificates;
+  }
+
+  /** Of a verified file, of a plugin's package (its certificates alone), or by default of the app itself. */
+  @SuppressWarnings("unchecked")
+  static Signing.Details details(Vm vm, Obj info) {
+    if (info.data instanceof Signing.Details known) return known;
+    if (info.data instanceof List<?> list) return new Signing.Details(2, (List<byte[]>) list, null);
+    java.nio.file.Path apk = vm.resources.apk();
+    return new Signing.Details(apk == null ? 0 : Signing.scheme(apk), of(vm).certificates(), null);
+  }
+
+  /** PackageManager.getVerifiedSigningInfo: checks the whole file, the app's own APK too. */
+  private static Obj verified(Vm vm, String path, int atLeast) {
+    java.nio.file.Path apk = vm.resources.archive(path), copy = null;
+    try {
+      try {
+        if (apk == null) {
+          copy = java.nio.file.Files.createTempFile("apksim-art-", ".apk"); // so that nothing changes it meanwhile
+          try (java.io.InputStream in = vm.storage.contents(path)) {
+            java.nio.file.Files.copy(in, copy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+          }
+        }
+        Obj info = vm.allocate(P + "SigningInfo;");
+        info.data = VerifiedApk.verify(apk == null ? copy : apk, path, atLeast, ArtManifest.DEVICE_SDK);
+        return info;
+      } catch (java.io.IOException e) {
+        throw new VerifiedApk.Refused(VerifiedApk.NO_CERTIFICATES, "Failed to collect certificates from " + path, e);
+      } finally {
+        if (copy != null) copy.toFile().delete();
+      }
+    } catch (VerifiedApk.Refused e) {
+      String type = P + "SigningInfoException;";
+      Obj error = vm.allocate(type);
+      Errors.call(vm, type, "<init>(" + S + "Ljava/lang/Throwable;)V", error, new Object[]{e.getMessage(), e.getCause()});
+      Beans.set(error, "code", e.code);
+      throw new Vm.Thrown(error);
+    }
   }
 
   static Object signatures(Vm vm, List<byte[]> all) {
@@ -462,14 +507,17 @@ final class Packages {
       }
       case "Signature" -> { return signature(method, self, a); }
       case "SigningInfo" -> {
-        @SuppressWarnings("unchecked")
-        List<byte[]> certs = self != null && self.data instanceof List<?> list ? (List<byte[]>) list : of(vm).certificates();
+        if (self == null) return Platform.MISSING;
+        Signing.Details info = details(vm, self);
+        List<byte[]> certs = info.signers();
         return switch (method) {
           case "getApkContentsSigners()[" + P + "Signature;" -> signatures(vm, certs);
-          case "getSigningCertificateHistory()[" + P + "Signature;" -> certs.size() > 1 ? null : signatures(vm, certs);
+          case "getSigningCertificateHistory()[" + P + "Signature;" -> certs.size() > 1 ? null : signatures(vm, info.past() == null ? certs : info.past());
           case "hasMultipleSigners()Z" -> certs.size() > 1 ? 1 : 0;
-          case "hasPastSigningCertificates()Z" -> 0;
-          case "getSchemeVersion()I" -> self != null && self.data instanceof List<?> ? 2 : vm.resources.apk() == null ? 0 : Signing.scheme(vm.resources.apk());
+          case "hasPastSigningCertificates()Z" -> info.past() == null ? 0 : 1;
+          case "getSchemeVersion()I" -> info.scheme();
+          case "signersMatchExactly(" + P + "SigningInfo;)Z" -> info.matches(details(vm, (Obj) java.util.Objects.requireNonNull(a[0]))) ? 1 : 0;
+          case "describeContents()I" -> 0;
           case "getPublicKeys()Ljava/util/Collection;" -> {
             Object signers = signatures(vm, certs);
             List<Object> keys = new ArrayList<>();
@@ -479,6 +527,7 @@ final class Packages {
           default -> Platform.MISSING;
         };
       }
+      case "SigningInfoException" -> { return self != null && method.equals("getCode()I") ? Beans.value(self, "code", "I") : Platform.MISSING; }
       case "PackageItemInfo", "ComponentInfo", "ResolveInfo", "ApplicationInfo" -> { return loaded(vm, type, method, self, a); }
     }
     return Platform.MISSING;
@@ -578,6 +627,8 @@ final class Packages {
           Obj service = vm.framework.plugins.serviceInfo(Component.of(a[0]));
           if (service != null) return service;
         }
+        Component wanted = name.equals("getActivityInfo") ? Component.of(a[0]) : null;
+        if (wanted != null && wanted.equals(SystemApps.PICKER)) return SystemApps.activityInfo(vm, wanted);
         return info(vm, component(vm, a[0], kind.get(), flags), flags);
       }
       case "queryIntentActivities", "queryIntentServices", "queryBroadcastReceivers", "queryIntentContentProviders" -> {
@@ -594,7 +645,8 @@ final class Packages {
       }
       case "resolveContentProvider" -> {
         Info info = provider(vm, (String) a[0]);
-        return info == null || !packages.enabled(info) && (flags & DISABLED) == 0 ? null : info(vm, info, flags);
+        if (info == null) return SystemApps.providerInfo(vm, (String) a[0]);
+        return !packages.enabled(info) && (flags & DISABLED) == 0 ? null : info(vm, info, flags);
       }
       case "queryContentProviders" -> {
         List<Object> found = new ArrayList<>();
@@ -604,16 +656,20 @@ final class Packages {
       }
       case "getApplicationInfo" -> {
         if (pkg(vm).equals(a[0])) return application(vm, flags);
-        if (hasWebView(vm) && WEBVIEW.equals(a[0])) return webView(vm, true);
-        Obj app = vm.framework.plugins == null ? null : vm.framework.plugins.packageInfo((String) a[0], true, flags);
+        if (WEBVIEW.equals(a[0])) return webView(vm, true);
+        Obj app = SystemApps.application(vm, (String) a[0]);
+        if (app == null && vm.framework.peers != null) app = vm.framework.peers.describe((String) a[0], true);
+        if (app == null && vm.framework.plugins != null) app = vm.framework.plugins.packageInfo((String) a[0], true, flags);
         if (app == null) throw missing(vm, a[0]);
         return app;
       }
       case "getPackageInfo" -> {
         String wanted = a[0] instanceof Obj versioned ? (String) vm.call(versioned, "getPackageName", "()" + S) : (String) a[0];
         if (pkg(vm).equals(wanted)) return packages.describe(flags);
-        if (hasWebView(vm) && WEBVIEW.equals(wanted)) return webView(vm, false);
-        Obj info = vm.framework.plugins == null ? null : vm.framework.plugins.packageInfo(wanted, false, flags);
+        if (WEBVIEW.equals(wanted)) return webView(vm, false);
+        Obj info = SystemApps.pkg(vm, wanted);
+        if (info == null && vm.framework.peers != null) info = vm.framework.peers.describe(wanted, false);
+        if (info == null && vm.framework.plugins != null) info = vm.framework.plugins.packageInfo(wanted, false, flags);
         if (info == null) throw missing(vm, wanted);
         return info;
       }
@@ -621,7 +677,9 @@ final class Packages {
         boolean app = name.equals("getInstalledApplications");
         ArrayList<Object> result = new ArrayList<>();
         result.add(app ? application(vm, flags) : packages.describe(flags));
-        if (hasWebView(vm) && !WEBVIEW.equals(pkg(vm))) result.add(webView(vm, app));
+        if (!WEBVIEW.equals(pkg(vm))) result.add(webView(vm, app));
+        SystemApps.installed(vm, result, app);
+        if (vm.framework.peers != null) vm.framework.peers.installed(result, app);
         if (vm.framework.plugins != null) vm.framework.plugins.installed(result, app, flags);
         return result;
       }
@@ -629,7 +687,8 @@ final class Packages {
       case "getInstalledModules" -> { return new ArrayList<>(); }
       case "getPackageUid" -> {
         if (pkg(vm).equals(a[0])) return UID;
-        if (hasWebView(vm) && WEBVIEW.equals(a[0])) return WEBVIEW_UID;
+        if (WEBVIEW.equals(a[0])) return WEBVIEW_UID;
+        if (SystemApps.uid((String) a[0]) != null) return SystemApps.uid((String) a[0]);
         Integer pluginUid = vm.framework.plugins == null ? null : vm.framework.plugins.packageUid((String) a[0]);
         if (pluginUid != null) return pluginUid;
         throw missing(vm, a[0]);
@@ -712,12 +771,14 @@ final class Packages {
       }
       case "getPackagesForUid(I)[" + S -> {
         if ((int) a[0] == UID) return new String[]{pkg(vm)};
-        if (hasWebView(vm) && (int) a[0] == WEBVIEW_UID) return new String[]{WEBVIEW};
+        if ((int) a[0] == WEBVIEW_UID) return new String[]{WEBVIEW};
+        if (SystemApps.owner((int) a[0]) != null) return new String[]{SystemApps.owner((int) a[0])};
         return vm.framework.plugins == null ? null : vm.framework.plugins.packagesForUid((int) a[0]);
       }
       case "getNameForUid(I)" + S -> {
         if ((int) a[0] == UID) return pkg(vm);
-        if (hasWebView(vm) && (int) a[0] == WEBVIEW_UID) return WEBVIEW;
+        if ((int) a[0] == WEBVIEW_UID) return WEBVIEW;
+        if (SystemApps.owner((int) a[0]) != null) return SystemApps.owner((int) a[0]);
         String[] names = vm.framework.plugins == null ? null : vm.framework.plugins.packagesForUid((int) a[0]);
         return names != null && names.length > 0 ? names[0] : null;
       }
@@ -732,13 +793,17 @@ final class Packages {
         for (byte[] signer : c1) if (c2.stream().noneMatch(other -> java.util.Arrays.equals(signer, other))) return -3;
         return 0;
       }
+      case "getVerifiedSigningInfo(" + S + "I)" + P + "SigningInfo;" -> {
+        return VerifiedApk.available() ? verified(vm, java.util.Objects.requireNonNull((String) a[0]), (int) a[1]) : Platform.MISSING;
+      }
       case "hasSigningCertificate(" + S + "[BI)Z", "hasSigningCertificate(I[BI)Z" -> {
-        if ((int) a[2] != 0 && (int) a[2] != 1) return 0;
+        int input = (int) a[2];
+        if (input != 0 && input != 1) throw new Vm.Thrown(new IllegalArgumentException("Unknown certificate type " + input));
         List<byte[]> certs = packages.signers(a[0]);
         if (certs == null) return 0;
         for (byte[] certificate : certs) {
           byte[] held = certificate;
-          if ((int) a[2] == 1) {
+          if (input == 1) {
             try { held = java.security.MessageDigest.getInstance("SHA-256").digest(certificate); }
             catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
           }
