@@ -548,9 +548,9 @@ final class Vm {
       list.set(this, (Object[]) value);
       return;
     }
-    if (platform(f.owner())) { AndroidContext.put(f, receiver, value); return; }
+    if (platform(f.owner())) { AndroidContext.put(this, f, receiver, value); return; }
     FieldRef inherited = platformField(f, receiver);
-    if (inherited != null) { AndroidContext.put(inherited, receiver, value); return; }
+    if (inherited != null) { AndroidContext.put(this, inherited, receiver, value); return; }
     java.lang.invoke.VarHandle library = libraryField(f, receiver);
     if (library != null) { Core.putField(this, library, f.type(), receiver, value); return; }
     slot(f.owner(), f.name(), f.type(), receiver).set(value);
@@ -738,6 +738,7 @@ final class Vm {
     try {
       if ((m.access & 0x100) != 0) {
         Object[] values = Interpreter.box(m.key, !m.isStatic(), p, r);
+        if (m instanceof DexClass.Answered known) return callStatic("Landroid/os/HiddenMembers;", known.answer, m.key.descriptor, values);
         Object result = Kit.has(m.owner.type) ? KitNatives.call(this, m.owner.type, m.key.text(), values) : natives.invoke(m.owner.type, m.key.text(), m.access, values);
         return store(result, m.key.returns, p, m);
       }
