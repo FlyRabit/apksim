@@ -1556,6 +1556,8 @@ final class ArtProcesses implements AutoCloseable {
 
   String control(Screen s, String verb, String line) {
     if (!UI.contains(verb) && !(verb.equals("bars") && line.trim().equals("bars"))) return null;
+    if (line.length() > BinderLink.MAX_TEXT)  // from a test: the control port takes no line this long
+      return "error: too long for the activity's process: " + line.length() + " characters";
     return (String) exchange(s, "control", line, null, 0, 0);
   }
 
@@ -1751,7 +1753,12 @@ final class ArtProcesses implements AutoCloseable {
           reply.writeInt(picture == null ? 0 : picture.getHeight());
           if (picture != null) rows(reply, 0);
         }
-      } else reply.writeString((String) value);
+      } else {
+        String answer = (String) value;
+        if (answer != null && answer.length() > BinderLink.MAX_TEXT)
+          answer = "error: the answer of the activity's process is too long: " + answer.length() + " characters";
+        reply.writeString(answer);
+      }
     } catch (Exception failure) {
       task.cancel(false);
       throw new IllegalStateException("activity " + op, failure);
