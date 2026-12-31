@@ -776,7 +776,8 @@ def suite(args, check):
                     "aDroppedSharedMemoryClosesOnlyItsOwn anImagesExifIsReadByDescriptor "
                     "closesOfManyThreadsHitTheirOwnFiles"),
                 "OsEnvTest": (
-                    "androidDefaultsArePresentAndAligned setGetAndOverwriteEnvironmentVariables "
+                    "androidDefaultsArePresentAndAligned pathIsTheDevices systemGetenvReadsTheSameEnvironment "
+                    "setGetAndOverwriteEnvironmentVariables "
                     "environReflectsSetAndUnset unsetenvOfMissingVariableSucceeds invalidNamesAndNullsAreRejected "
                     "nativeAndJavaShareAppScopedEnvironment concurrentReadAndWriteStayConsistent"),
                 "InotifyTest": (
