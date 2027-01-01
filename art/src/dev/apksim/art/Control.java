@@ -72,7 +72,8 @@ final class Control implements AutoCloseable {
   void restarted() {
     stream.cancelInput(); // the connection stays, a press on the old app's screen does not
     if (microphone != null) microphone.close();
-    if (camera != null) camera.close();
+    Vm old = cameras;  // whether or not a program had asked: one that comes before the new app is up would get the old one's
+    if (old != null) Camera.of(old).close();
     hangUp();
     for (Request request : pending) {
       String prefix = request.line.startsWith("checked ") ? "failed " : "";
