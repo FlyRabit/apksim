@@ -1,10 +1,11 @@
-// ELF code calling System or Runtime library methods through JNI needs the same loader as translated DEX.
+// ELF code asking for the class loader or loading libraries through JNI needs the same loader as translated DEX.
 // The JNI table is process-wide: never change what the host's own libraries load.
 #pragma once
 #include <jni.h>
 
 static struct {
-  jclass natives;
+  jclass natives, app_loader;
+  jmethodID class_get_loader, loader_of;
   jmethodID load, library, system_load, system_library;
   jmethodID runtime_load, runtime_library, system_map, map;
   jobject (JNICALL *object_a)(JNIEnv *, jclass, jmethodID, const jvalue *);
@@ -40,6 +41,13 @@ static int jni_guest_call(JNIEnv *env, const void *caller) {
 #else
   return 0;
 #endif
+}
+
+// Class.getClassLoader() in an ELF library bypasses the translator. Ask AppLoader.of on each call:
+// it knows which classes came from the APK and leaves classes from other loaders alone.
+static jobject jni_class_loader(JNIEnv *env, jobject type) {
+  jvalue args[] = {{.l = type}};
+  return jni_load.object_a(env, jni_load.app_loader, jni_load.loader_of, args);
 }
 
 static jmethodID runtime_load_target(jmethodID method) {
@@ -99,4 +107,14 @@ static void jni_load_install(JNIEnv *env, struct JNINativeInterface_ *table) {
   table->CallNonvirtualVoidMethodA = s_call_nonvirtual_void_a;
   jni_load.original_a = table->CallStaticVoidMethodA;
   table->CallStaticVoidMethodA = s_call_static_void_a;
+
+  jclass type = (*env)->FindClass(env, "java/lang/Class");
+  if (!type) return;
+  jclass app = (*env)->FindClass(env, "dev/apksim/AppLoader");
+  if (!app) return;
+  jni_load.app_loader = (*env)->NewGlobalRef(env, app);
+  if (!jni_load.app_loader) return;
+  jni_load.loader_of = (*env)->GetStaticMethodID(env, app, "of", "(Ljava/lang/Class;)Ljava/lang/ClassLoader;");
+  if (!jni_load.loader_of) return;
+  jni_load.class_get_loader = (*env)->GetMethodID(env, type, "getClassLoader", "()Ljava/lang/ClassLoader;");
 }
