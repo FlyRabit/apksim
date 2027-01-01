@@ -887,6 +887,7 @@ public final class Main {
     vm.framework.gaps.on = !gapsFail;
     environment.initialize(vm, profile);
     if (control != null) {
+      vm.framework.onCancelInput = control.stream::cancelInput;
       if (port >= 0 && !mic.equals("off")) control.microphone = Microphone.of(vm);
       if (port >= 0 && Camera.enabled(vm)) control.cameras = vm;
       if (control.inspector != null) vm.net.inspector.adopt(control.inspector);

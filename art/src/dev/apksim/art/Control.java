@@ -63,6 +63,7 @@ final class Control implements AutoCloseable {
   final ScreenStream stream = new ScreenStream(this);
 
   void restarted() {
+    stream.cancelInput(); // the connection stays, a press on the old app's screen does not
     if (microphone != null) microphone.close();
     if (camera != null) camera.close();
     for (Request request : pending) {
