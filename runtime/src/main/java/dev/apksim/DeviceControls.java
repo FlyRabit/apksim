@@ -1328,7 +1328,7 @@ final class DeviceControls {
         return SimWindow.dragResize(Integer.parseInt(wh[0]), Integer.parseInt(wh[1]), ms);
       }
       case "rotate" -> {
-        // rotate left|right (a quarter turn), or rotate portrait|landscape
+        // rotate left|right (a quarter turn), rotate portrait|landscape, or rotate 0|90|180|270 (the display's rotation)
         String to = a.length > 1 ? a[1] : "right";
         boolean landscapeNow = w > h;
         int turn = switch (to) {
@@ -1336,10 +1336,15 @@ final class DeviceControls {
           case "right" -> 1;
           case "portrait" -> landscapeNow ? (rotation == 1 ? 3 : 1) : 0;
           case "landscape" -> landscapeNow ? 0 : 1;
+          case "0", "90", "180", "270" -> (Integer.parseInt(to) / 90 - rotation + 4) % 4;
           default -> -1;
         };
-        if (turn < 0) return Answers.failed("usage: rotate left|right|portrait|landscape");
-        if (turn == 0) return "unchanged";
+        if (turn < 0) return Answers.failed("usage: rotate left|right|portrait|landscape|0|90|180|270");
+        if (turn == 0) {
+          // Robolectric counts a display wider than tall as turned: a tablet's upright one is ROTATION_0 when asked for.
+          if (to.equals(String.valueOf(rotation * 90))) setRotation(app, rotation);
+          return "unchanged";
+        }
         return rotate(turn, before);
       }
       case "open" -> {
@@ -1705,10 +1710,11 @@ final class DeviceControls {
    * renderer and window resize, and activities get the configuration change (recreated unless they handle it).
    */
   private String rotate(int turn, Configuration before) {
-    if (recording != null) run(new String[] {"record", "stop"});  // a movie keeps one frame size
+    boolean half = turn == 2;  // upside down keeps the size, so the surfaces, and a movie of them, stay
+    if (recording != null && !half) run(new String[] {"record", "stop"});  // a movie keeps one frame size
     rotation = (rotation + turn) % 4;
-    int nw = h;
-    int nh = w;
+    int nw = half ? w : h;
+    int nh = half ? h : w;
     float d = app.getResources().getDisplayMetrics().density;
     RuntimeEnvironment.setQualifiers("+w" + Math.round(nw / d) + "dp-h" + Math.round(nh / d) + "dp-" + (nw > nh ? "land" : "port"));
     org.robolectric.shadows.ShadowDisplay display = org.robolectric.Shadows.shadowOf(
@@ -1716,7 +1722,7 @@ final class DeviceControls {
     display.setRotation(rotation);
     w = nw;
     h = nh;
-    resizer.resize(nw, nh, false);
+    if (!half) resizer.resize(nw, nh, false);
     Device.setCurrent(Device.current().withSize(Math.round(nw / d), Math.round(nh / d)));
     SkinShape.rotation = rotation;
     if (Skinning.current() != null) skinChanged();  // the frame turns with the display, and the cutout with it
@@ -1725,7 +1731,7 @@ final class DeviceControls {
     showTitle();
     Fold.changed();
     tellDisplay();
-    return r + " (" + (nw > nh ? "landscape" : "portrait") + ", rotation " + rotation * 90 + ")";
+    return (half ? "ok" : r) + " (" + (nw > nh ? "landscape" : "portrait") + ", rotation " + rotation * 90 + ")";
   }
 
   /** Activities that handle a size change themselves keep their window: give it the new size. */
