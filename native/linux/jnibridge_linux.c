@@ -316,8 +316,9 @@ static void JNICALL s_call_static_void(JNIEnv *env, jclass cls, jmethodID method
 static jobject (JNICALL *original_StaticObject)(JNIEnv *env, jclass cls, jmethodID method, va_list args);
 
 static jobject guest_StaticObject(JNIEnv *env, jclass cls, jmethodID method, va_list args, const void *caller) {
-  if (method == jni_load.system_map && jni_guest_call(env, caller))
-    return original_StaticObject(env, jni_load.natives, jni_load.map, args);
+  jclass owner;
+  jmethodID target = jni_static_object_target(method, &owner);
+  if (target && jni_guest_call(env, caller)) return original_StaticObject(env, owner, target, args);
   return original_StaticObject(env, cls, method, args);
 }
 

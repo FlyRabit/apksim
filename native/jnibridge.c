@@ -152,8 +152,11 @@ uint64_t jni_from_elf(int idx, Saved *r, char *overflow) {
       jni_names_load(env, (jobject)r->x[1], mid, family == CALL_NONVIRTUAL, args, &found)) {
     return (uint64_t)found;
   }
-  if (family == CALL_STATIC && offset < 2 && mid == jni_load.system_map)
-    return (uint64_t)jni_orig->CallStaticObjectMethodA(env, jni_load.natives, jni_load.map, args);
+  if (family == CALL_STATIC && offset < 2) {
+    jclass owner;
+    jmethodID target = jni_static_object_target(mid, &owner);
+    if (target) return (uint64_t)jni_orig->CallStaticObjectMethodA(env, owner, target, args);
+  }
   if ((family == CALL_METHOD || family == CALL_NONVIRTUAL) && offset / 3 == 9) {
     jmethodID target = runtime_load_target(mid);
     if (target) {

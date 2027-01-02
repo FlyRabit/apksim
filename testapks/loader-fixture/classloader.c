@@ -1,4 +1,4 @@
-// Loaded by the gaps fixture's no-library case in a temporary copy of its APK.
+// ClassLoaderFixture: the six JNI calls to Class.getClassLoader and the three to Proxy.newProxyInstance.
 #include <jni.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -12,62 +12,40 @@ static jobject loader_v(JNIEnv *env, jclass receiver, jclass owner, jmethodID ge
   return result;
 }
 
-static jint fail(JNIEnv *env, const char *why) {
-  if (!(*env)->ExceptionCheck(env)) {
-    jclass main = (*env)->FindClass(env, "dev/apksim/gapsfixture/Main");
-    jmethodID say = main ? (*env)->GetStaticMethodID(env, main, "say", "(Ljava/lang/String;)V") : NULL;
-    if (say) {
-      jstring message = (*env)->NewStringUTF(env, why);
-      if (message) (*env)->CallStaticVoidMethod(env, main, say, message);
-    }
+JNIEXPORT jobject JNICALL Java_dev_apksim_composeapp_ClassLoaderFixture_loaderOf(
+    JNIEnv *env, jobject self, jclass type, jint form) {
+  jclass cls = (*env)->GetObjectClass(env, type);
+  if (!cls) return NULL;
+  jmethodID get = (*env)->GetMethodID(env, cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+  if (!get) return NULL;
+  // No arguments: the A forms can pass NULL.
+  switch (form) {
+    case 0: return (*env)->CallObjectMethod(env, type, get);
+    case 1: return loader_v(env, type, NULL, get);
+    case 2: return (*env)->CallObjectMethodA(env, type, get, NULL);
+    case 3: return (*env)->CallNonvirtualObjectMethod(env, type, cls, get);
+    case 4: return loader_v(env, type, cls, get);
+    default: return (*env)->CallNonvirtualObjectMethodA(env, type, cls, get, NULL);
   }
-  return JNI_ERR;
 }
 
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
-  JNIEnv *env;
-  if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
-  jclass thread = (*env)->FindClass(env, "android/app/ActivityThread");
-  if (!thread) return JNI_ERR;
-  jmethodID current = (*env)->GetStaticMethodID(env, thread, "currentApplication", "()Landroid/app/Application;");
-  if (!current) return JNI_ERR;
-  jobject app = (*env)->CallStaticObjectMethod(env, thread, current);
-  if (!app) return JNI_ERR;
-  const char *sig = "()Ljava/lang/ClassLoader;";
-  jmethodID context_get = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, app), "getClassLoader", sig);
-  if (!context_get) return JNI_ERR;
-  jobject expected = (*env)->CallObjectMethod(env, app, context_get);
-  if (!expected) return fail(env, "no application loader");
+static jobject proxy_v(JNIEnv *env, jclass proxy, jmethodID create, ...) {
+  va_list args;
+  va_start(args, create);
+  jobject result = (*env)->CallStaticObjectMethodV(env, proxy, create, args);
+  va_end(args);
+  return result;
+}
 
-  jclass main = (*env)->FindClass(env, "dev/apksim/gapsfixture/Main");
-  if (!main) return JNI_ERR;
-  jclass cls = (*env)->GetObjectClass(env, main);
-  jmethodID get = (*env)->GetMethodID(env, cls, "getClassLoader", sig);
-  if (!get) return JNI_ERR;
-  // The getter takes no arguments. In particular the A variants can pass NULL.
-  jobject loader = NULL;
-  for (int i = 0; i < 6; i++) {
-    switch (i) {
-      case 0: loader = (*env)->CallObjectMethod(env, main, get); break;
-      case 1: loader = loader_v(env, main, NULL, get); break;
-      case 2: loader = (*env)->CallObjectMethodA(env, main, get, NULL); break;
-      case 3: loader = (*env)->CallNonvirtualObjectMethod(env, main, cls, get); break;
-      case 4: loader = loader_v(env, main, cls, get); break;
-      default: loader = (*env)->CallNonvirtualObjectMethodA(env, main, cls, get, NULL); break;
-    }
-    if ((*env)->ExceptionCheck(env)) return JNI_ERR;
-    if (!(*env)->IsSameObject(env, expected, loader)) return fail(env, "JNI and Context disagree on the app loader");
-  }
-  jobject boot = (*env)->CallObjectMethod(env, cls, get);
-  if ((*env)->ExceptionCheck(env)) return JNI_ERR;
-  if (boot) return fail(env, "bootstrap loader changed");
-
-  jclass base = (*env)->FindClass(env, "java/lang/ClassLoader");
-  if (!base) return JNI_ERR;
-  jmethodID find = (*env)->GetMethodID(env, base, "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;");
-  if (!find) return JNI_ERR;
-  jstring name = (*env)->NewStringUTF(env, "notintheapk");
-  if (!name) return JNI_ERR;
-  if (!(*env)->CallObjectMethod(env, loader, find, name)) return fail(env, "packaged library not found");
-  return JNI_VERSION_1_6;
+JNIEXPORT jobject JNICALL Java_dev_apksim_composeapp_ClassLoaderFixture_proxy(
+    JNIEnv *env, jobject self, jobject loader, jobjectArray interfaces, jobject handler, jint form) {
+  jclass proxy = (*env)->FindClass(env, "java/lang/reflect/Proxy");
+  if (!proxy) return NULL;
+  jmethodID create = (*env)->GetStaticMethodID(env, proxy, "newProxyInstance",
+      "(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;");
+  if (!create) return NULL;
+  if (form == 0) return (*env)->CallStaticObjectMethod(env, proxy, create, loader, interfaces, handler);
+  if (form == 1) return proxy_v(env, proxy, create, loader, interfaces, handler);
+  jvalue args[] = {{.l = loader}, {.l = interfaces}, {.l = handler}};
+  return (*env)->CallStaticObjectMethodA(env, proxy, create, args);
 }

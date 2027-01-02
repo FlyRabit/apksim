@@ -629,7 +629,9 @@ through JNI, content and focus, a recreation with three saved bytes and the fina
 - On the default engine, the same six JNI calls from ELF code for `Class.getClassLoader()` go through
   `AppLoader.of`, just like translated DEX. Once an app loader exists, an APK class defined by the system
   loader reports the app loader, so `findLibrary` sees the APK's native libraries. Other classes keep their
-  defining loader. `scripts/native-class-loader-check.sh` exercises this from `JNI_OnLoad`.
+  defining loader. JNI calls to `Proxy.newProxyInstance` go through `AppLoader.newProxyInstance` so the
+  reported loader works even for a non-public app interface. `NativeLoaderTest` checks both calls and
+  `DexLoadingTest.jniKeepsThePluginsDefiningLoader` checks a class defined by a plugin.
 - Stack overflows in ELF code (issue 876; Mac only). ELF code called from Java runs on the calling thread's own stack,
   not one apksim maps: a Java thread's (2 MB, the launcher's `-Xss2m`, unless the app's `Thread` asked for another
   size; HotSpot keeps its lowest 48 KB unreadable as its red, yellow and reserved zones), or for a thread the library
