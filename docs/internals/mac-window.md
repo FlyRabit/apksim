@@ -288,7 +288,7 @@ CENTER_CROP ImageViews, `drawBitmap(Bitmap, Matrix, Paint)`, a mutable bitmap re
 still for pixel comparisons, `?video=1` adds the clip scaled up in a large TextureView, `?list=1` is instead a
 10,000-row ListView binding a new 720x400 bitmap per row, the native-memory check in rendering.md "Rules"), the
 GpuBitmaps check on `--device tablet`.
-`apksim://bluetooth` opens `BluetoothActivity`: "bluetooth: on, scanner yes", the ACTION_STATE_CHANGED broadcasts
+`apksim://bluetooth` (`?serial=ADDR`: a serial socket too, `scripts/bluetooth-check.py`) opens `BluetoothActivity`: "bluetooth: on, scanner yes", the ACTION_STATE_CHANGED broadcasts
 received ("broadcasts: TURNING_OFF OFF") and the Bluetooth features (`scripts/adb-check.py` switches it with `svc`); its
 text is white on the blue, so a changed line differs by more than a replay's per-channel delta of 64 (the theme's dark
 text did not: a replay "matched" with the line changed, found by `scripts/pr-evidence-check.py`).
@@ -364,12 +364,13 @@ Back dismisses it. The simulator's language can be changed with `locale fr-FR` o
 Unresolved Wi-Fi and package-scoped Settings requests still throw ActivityNotFoundException (issue 504). Test runs keep Robolectric's
 recorded starts, and starts for a result still receive RESULT_CANCELED. Checked by `ci-smoke.sh`.
 `apksim://documents` opens `DocumentsActivity`: "Pick a folder" (ACTION_OPEN_DOCUMENT_TREE) lists it with each file's length as read, and writes a note into it that java.io.File then finds; "Export report" (ACTION_CREATE_DOCUMENT) saves
-"trip report.txt". Each line counts its answers (control-commands.md; `ci-smoke.sh`, `slot-check.sh`).
+"trip report.txt". Each line counts its answers (control-commands.md; `ci-smoke.sh`, `slot-check.sh`). "View picture" asks another app to show a picture whose name is not a picture's.
 `apksim://slot` opens `SlotStateActivity`: the Settings.Global values `apksim_slot_check` and `apksim_slot_seed` and the
 file `/sdcard/apksim-slot-check.txt` as Application.onCreate saw them ("at app start") and now, the `apksim-seed` preference and `files/apksim-seed.txt` as it saw them ("own data at app start", `--data-file`), and "Write" to set the
 first and the file, plus typed values (Global putInt, Secure putLong, System putFloat; "typed:" reads them back with the
 typed getters: the slot keeps text, as Android's provider does, and the getters parse it) (`scripts/slot-check.sh`
 drives it across launches, and checks `adb shell settings get` when adb is on PATH).
+`apksim://jobs` opens `JobsActivity`: "Enqueue" gives work to a `JobIntentService` and to a `JobService` that takes it itself, and lists what each got (control-commands.md; `ci-smoke.sh`).
 `apksim://uimode` opens `UiModeActivity`: UiModeManager's type and night mode and the device's touch screen and navigation, as
 Application.onCreate saw them and now, with the app's own `setNightMode` ("Night"); the end of `scripts/slot-check.sh` drives it.
 `apksim://camera[?mode=compatible]` opens `CameraActivity`: CameraX's Preview in a PreviewView (a SurfaceView; `compatible`:

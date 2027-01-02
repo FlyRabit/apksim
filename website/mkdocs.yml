@@ -112,6 +112,7 @@ nav:
       - 'Automation': automation.md
       - 'From JVM Code': jvm-client.md
       - 'adb Device': adb-device.md
+      - 'agent-device': agent-device.md
       - 'Debugging': debugging.md
       - 'App Restarts': restart.md
       - 'Exit Statuses and Timeouts': exit-statuses.md
@@ -135,6 +136,7 @@ nav:
           - 'Overview': agents-ble-scenes.md
           - 'MCP Server': mcp.md
           - 'Bluetooth LE': ble.md
+          - 'Bluetooth Headphones and Serial': bluetooth.md
           - 'Health Connect': health-connect.md
           - 'Scenes': scenes.md
   - 'Testing & CI':
